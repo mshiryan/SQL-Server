@@ -75,10 +75,13 @@
             <span id="changesCount" class="count-pill"></span>
             <div class="segmented" role="group" aria-label="حالت نمایش تغییرات"><button type="button" id="latestModeBtn" aria-pressed="true">آخرین تغییر</button><button type="button" id="newRecordsModeBtn" aria-pressed="false">رکوردهای جدید</button><button type="button" id="allModeBtn" aria-pressed="false">همهٔ تغییرات</button></div>
             <button type="button" id="showAllChanges" class="btn ghost hidden">نمایش همهٔ جداول</button>
+            <button type="button" id="scanBtn" class="btn primary">🔍 پویش کامل جدول‌ها</button>
             <button type="button" id="clearActivity" class="btn ghost">پاک کردن فهرست</button>
-            <a class="btn primary" href="/api/report.md">گزارش .md ↓</a>
+            <a class="btn ghost" href="/api/report.md">گزارش .md ↓</a>
           </div>
         </div>
+        <div id="scanHint" class="scan-hint">جدول‌ها را یک بار «پویش کامل» کنید تا وضعیت پایه ثبت شود؛ از آن پس هر تغییر قیمت یا رکورد تازه در <b>همهٔ جدول‌ها</b> اینجا دیده می‌شود.</div>
+        <div id="scanPanel" class="scan-panel hidden"></div>
         <div id="changesGroups"></div>
       </div>
 

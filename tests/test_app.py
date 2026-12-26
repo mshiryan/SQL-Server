@@ -34,13 +34,23 @@ class AppTests(unittest.TestCase):
         self._old_config_env = os.environ.get('SQLMON_CONFIG_PATH')
         os.environ['SQLMON_CONFIG_PATH'] = str(Path(self._tmp.name) / 'session.json')
         os.environ['SQLMON_MARKS_PATH'] = str(Path(self._tmp.name) / 'marks.json')
+        os.environ['SQLMON_SCAN_PATH'] = str(Path(self._tmp.name) / 'scan.json')
         webapp._table_counts.clear()
         webapp._row_marks.clear()
         webapp._marks_loaded = False
         webapp._tracks.clear()
+        webapp._scan_signatures.clear()
+        webapp._scan_loaded = False
+        webapp._scan_state.update({'status': 'idle', 'database': '', 'total': 0, 'done': 0,
+                                   'current': '', 'changedTables': [], 'newRecords': 0,
+                                   'fieldChanges': 0, 'errors': [], 'message': '',
+                                   'hasResult': False})
 
     def tearDown(self):
         os.environ.pop('SQLMON_MARKS_PATH', None)
+        os.environ.pop('SQLMON_SCAN_PATH', None)
+        webapp._scan_signatures.clear()
+        webapp._scan_loaded = False
         webapp._row_marks.clear()
         webapp._table_counts.clear()
         webapp._marks_loaded = False
@@ -521,6 +531,122 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.json['newCount'], 0)
         self.assertEqual(response.json['tables'][0]['table'], 'LOG')
         self.assertIn('کلید اصلی', response.json['tables'][0]['note'])
+
+    # ------------------------------------------------------------------
+    # Full database scan
+    # ------------------------------------------------------------------
+    def run_scan(self, fingerprint, records=None):
+        """Run one scan pass with a canned table fingerprint."""
+        conn = FakeConnection([FakeCursor() for _ in range(6)])
+        with patch.object(webapp, 'read_table_counts', return_value=[
+                    {'schema': 'dbo', 'name': 'ARTICLE', 'rowCount': fingerprint['count']}]), \
+                patch.object(webapp, 'read_table_columns',
+                             return_value={'dbo.ARTICLE': self.track_columns()}), \
+                patch.object(webapp, 'get_connection', return_value=conn), \
+                patch.object(webapp, 'read_fingerprint', return_value=dict(fingerprint)), \
+                patch.object(webapp, 'top_key', return_value='0201011'), \
+                patch.object(webapp, 'rows_above_mark', return_value=records or []), \
+                patch.object(webapp, 'save_scan_signatures'):
+            return webapp.run_scan('HOLO001')
+
+    def test_signature_delta_detects_new_rows_columns_and_baseline(self):
+        before = {'count': 100, 'rowChecksum': 5, 'columns': {'A': 1, 'B': 2}}
+        self.assertTrue(webapp.signature_delta(None, before)['baseline'])
+
+        same = dict(before)
+        self.assertFalse(webapp.signature_delta(before, same)['changed'])
+
+        grown = {'count': 101, 'rowChecksum': 5, 'columns': {'A': 1, 'B': 2}}
+        delta = webapp.signature_delta(before, grown)
+        self.assertTrue(delta['changed'])
+        self.assertEqual(delta['delta'], 1)
+        self.assertEqual(delta['changedColumns'], [])
+
+        edited = {'count': 100, 'rowChecksum': 9, 'columns': {'A': 1, 'B': 7}}
+        delta = webapp.signature_delta(before, edited)
+        self.assertTrue(delta['changed'])
+        self.assertEqual(delta['delta'], 0)
+        self.assertEqual(delta['changedColumns'], ['B'])
+        self.assertTrue(delta['rowsChanged'])
+
+    def test_fingerprint_sql_reads_count_and_every_column_once(self):
+        cols = [{'name': 'A_Code', 'type': 'varchar'}, {'name': 'Sel_Price', 'type': 'float'}]
+        sql = webapp.fingerprint_sql('dbo', 'ARTICLE', cols)
+        self.assertTrue(sql.startswith('SELECT COUNT_BIG(*)'))
+        self.assertIn('CHECKSUM_AGG(BINARY_CHECKSUM([A_Code], [Sel_Price]))', sql)
+        self.assertIn('CHECKSUM_AGG(BINARY_CHECKSUM([Sel_Price]))', sql)
+        self.assertIn('FROM [dbo].[ARTICLE]', sql)
+
+    def test_scan_columns_skips_types_binary_checksum_cannot_handle(self):
+        cols = [{'name': 'a', 'type': 'int'}, {'name': 'b', 'type': 'text'},
+                {'name': 'c', 'type': 'image'}, {'name': 'd', 'type': 'nvarchar'}]
+        self.assertEqual([c['name'] for c in webapp.scan_columns(cols)], ['a', 'd'])
+
+    def test_scan_requires_an_active_connection(self):
+        response = self.client.post('/api/scan', json={'database': 'HOLO001'})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('وصل شوید', response.json['error'])
+
+    def test_scan_status_is_idle_before_the_first_scan(self):
+        response = self.client.get('/api/scan/status')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['status'], 'idle')
+        self.assertIn('progress', response.json)
+
+    def test_scan_reports_a_row_added_in_holoo(self):
+        webapp._activity.clear()
+        baseline = {'count': 150000, 'rowChecksum': 10,
+                    'columns': {'A_Code': 1, 'A_Name': 2, 'Sel_Price': 3}}
+        first = self.run_scan(baseline)
+        self.assertEqual(first['status'], 'done')
+        self.assertEqual(first['changedTables'], [])
+        self.assertEqual(webapp._scan_signatures['HOLO001|dbo|ARTICLE']['mark'], '0201011')
+
+        record = {
+            'key': {'A_Code': '0201013'}, 'keyDisplay': 'A_Code=0201013',
+            'fields': [{'name': 'A_Code', 'value': '0201013'}, {'name': 'A_Name', 'value': 'نئذ'}],
+            'fieldCount': 2, 'columnCount': 3,
+        }
+        after = {'count': 150001, 'rowChecksum': 11,
+                 'columns': {'A_Code': 4, 'A_Name': 5, 'Sel_Price': 3}}
+        result = self.run_scan(after, records=[record])
+
+        self.assertEqual(result['status'], 'done')
+        self.assertEqual(result['newRecords'], 1)
+        self.assertEqual(len(result['changedTables']), 1)
+        self.assertEqual(result['changedTables'][0]['table'], 'ARTICLE')
+        self.assertEqual(result['changedTables'][0]['newRecords'], 1)
+        self.assertEqual(result['changedTables'][0]['changedColumns'], ['A_Code', 'A_Name'])
+
+        changes = self.client.get('/api/changes').json['tables'][0]['changes']
+        self.assertEqual(changes[0]['field'], '(رکورد جدید)')
+        self.assertEqual(changes[0]['keyDisplay'], 'A_Code=0201013')
+        self.assertIn('پویش', changes[0]['description'])
+
+    def test_scan_reports_the_column_that_changed_in_a_large_table(self):
+        webapp._activity.clear()
+        baseline = {'count': 150000, 'rowChecksum': 10,
+                    'columns': {'A_Code': 1, 'A_Name': 2, 'Sel_Price': 3}}
+        self.run_scan(baseline)
+
+        # A price edited in Holoo: row count is unchanged, only one column moved.
+        after = {'count': 150000, 'rowChecksum': 88,
+                 'columns': {'A_Code': 1, 'A_Name': 2, 'Sel_Price': 77}}
+        result = self.run_scan(after)
+
+        self.assertEqual(result['changedTables'][0]['changedColumns'], ['Sel_Price'])
+        self.assertEqual(result['changedTables'][0]['delta'], 0)
+        changes = self.client.get('/api/changes').json['tables'][0]['changes']
+        self.assertEqual(changes[0]['field'], 'Sel_Price')
+        self.assertEqual(changes[0]['keyDisplay'], 'پویش کامل جدول‌ها')
+
+    def test_scan_stores_fingerprints_so_the_next_scan_compares_with_it(self):
+        baseline = {'count': 5, 'rowChecksum': 1, 'columns': {'A_Code': 2}}
+        self.run_scan(baseline)
+        stored = webapp._scan_signatures['HOLO001|dbo|ARTICLE']
+        self.assertEqual(stored['count'], 5)
+        self.assertEqual(stored['columns'], {'A_Code': 2})
+        self.assertTrue(stored['at'])
 
     def track_columns(self):
         return [

@@ -5,7 +5,7 @@ import os
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread
 from typing import Any
 
 from flask import Flask, jsonify, make_response, render_template, request, send_file
@@ -13,7 +13,7 @@ from io import BytesIO
 
 # Bumped whenever templates/static change, so the page can tell whether the
 # browser is running an older HTML together with a newer app.js.
-APP_VERSION = "4.5.0"
+APP_VERSION = "4.6.0"
 
 app = Flask(__name__)
 app.config.update(JSON_SORT_KEYS=False, MAX_CONTENT_LENGTH=2 * 1024 * 1024)
@@ -205,7 +205,9 @@ def activity_has(key_value: dict[str, Any], database: str, schema: str, table: s
         return any(_activity_identity(item) == identity for item in _activity)
 
 
-def record_new_record(database: str, schema: str, table: str, record: dict[str, Any]) -> bool:
+def record_new_record(database: str, schema: str, table: str, record: dict[str, Any],
+                      description: str = "رکورد تازه‌ای که بیرون از این برنامه اضافه شد",
+                      key_display: str | None = None) -> bool:
     """Add a record discovered by the watcher to the change history (once)."""
     field = "(رکورد جدید)"
     key_value = record.get("key") or {}
@@ -221,12 +223,12 @@ def record_new_record(database: str, schema: str, table: str, record: dict[str, 
         "schema": schema,
         "table": table,
         "field": field,
-        "key": record.get("keyDisplay", ""),
-        "keyDisplay": record.get("keyDisplay", ""),
+        "key": record.get("keyDisplay", "") or (key_display or ""),
+        "keyDisplay": record.get("keyDisplay", "") or (key_display or ""),
         "keyValue": {name: json_value(value) for name, value in key_value.items()},
         "old": None,
         "new": summary,
-        "description": "رکورد تازه‌ای که بیرون از این برنامه اضافه شد",
+        "description": description,
     })
     return True
 
@@ -569,7 +571,7 @@ _tracks: dict[str, dict[str, Any]] = {}
 TRACK_ROW_LIMIT = 50_000
 TRACK_CHANGE_LIMIT = 50
 TRACK_COLUMN_LIMIT = 200
-TRACK_KEEP = 3
+TRACK_KEEP = 8
 SKIP_TYPES = {
     "text", "ntext", "image", "xml", "timestamp", "rowversion",
     "geography", "geometry", "hierarchyid", "sql_variant",
@@ -938,6 +940,363 @@ def detect_new_records(conn, database: str) -> dict[str, Any]:
     if baseline_created:
         payload["message"] = "وضعیت پایهٔ دیتابیس ثبت شد؛ از این پس رکوردهای تازه خودکار شناسایی می‌شوند."
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Full database scan  (the "scan every table" button)
+#
+# Reading every row of every table is impossible on a Holoo-sized database, so
+# the scan reads one aggregate per table (COUNT + CHECKSUM_AGG over the row and
+# over every column).  That single scan tells us, per table:
+#
+#   * did the number of rows change?
+#   * which columns changed at all?
+#
+# Only for tables whose fingerprint changed do we go further: new rows are
+# named with the persisted high-water mark of the primary key (cheap index
+# seek, works for 150 000-record tables) and, when the table is small enough,
+# the row-level tracker compares every row checksum to report
+# ``field: old -> new``.  Nothing is ever written to SQL Server.
+# ---------------------------------------------------------------------------
+SCAN_COLUMN_LIMIT = 60
+SCAN_TABLE_LIMIT = 5000
+SCAN_KEEP_SNAPSHOTS = 8
+
+_scan_signatures: dict[str, dict[str, Any]] = {}
+_scan_loaded = False
+_scan_thread: Thread | None = None
+_scan_state: dict[str, Any] = {
+    "status": "idle", "database": "", "startedAt": "", "finishedAt": "",
+    "total": 0, "done": 0, "current": "", "changedTables": [],
+    "newRecords": 0, "fieldChanges": 0, "baselineTables": 0,
+    "errors": [], "message": "", "hasResult": False,
+}
+
+
+def scan_path() -> Path:
+    override = os.environ.get("SQLMON_SCAN_PATH")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".holoo-sql-monitor-scan.json"
+
+
+def load_scan_signatures() -> None:
+    global _scan_loaded
+    if _scan_loaded:
+        return
+    _scan_loaded = True
+    try:
+        with open(scan_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return
+    if isinstance(data, dict):
+        with _lock:
+            _scan_signatures.update({
+                str(key): value for key, value in data.items() if isinstance(value, dict)
+            })
+
+
+def save_scan_signatures() -> None:
+    path = scan_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(_scan_signatures, handle, ensure_ascii=False, default=str)
+    except OSError:
+        pass
+
+
+def scan_token(database: str, schema: str, table: str) -> str:
+    return f"{database}|{schema}|{table}"
+
+
+def scan_columns(cols: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Columns that BINARY_CHECKSUM accepts (text/image/xml are not usable)."""
+    return [c for c in cols if str(c.get("type", "")).lower() not in SKIP_TYPES][:SCAN_COLUMN_LIMIT]
+
+
+def fingerprint_sql(schema: str, table: str, cols: list[dict[str, Any]]) -> str:
+    """One statement = one table scan, however many columns there are."""
+    qtable = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    inner = ", ".join(quote_identifier(c["name"]) for c in cols)
+    parts = ["COUNT_BIG(*)"]
+    if inner:
+        parts.append(f"CHECKSUM_AGG(BINARY_CHECKSUM({inner}))")
+        parts.extend(
+            f"CHECKSUM_AGG(BINARY_CHECKSUM({quote_identifier(c['name'])}))" for c in cols
+        )
+    return f"SELECT {', '.join(parts)} FROM {qtable}"
+
+
+def read_fingerprint(conn, schema: str, table: str, cols: list[dict[str, Any]]) -> dict[str, Any]:
+    row = conn.cursor().execute(fingerprint_sql(schema, table, cols)).fetchone()
+    if not row:
+        return {"count": 0, "rowChecksum": None, "columns": {}}
+    count = int(row[0] or 0)
+    index = 1
+    row_checksum = None
+    if cols:
+        row_checksum = None if row[1] is None else int(row[1])
+        index = 2
+    columns: dict[str, Any] = {}
+    for column in cols:
+        value = row[index]
+        index += 1
+        columns[column["name"]] = None if value is None else int(value)
+    return {"count": count, "rowChecksum": row_checksum, "columns": columns}
+
+
+def signature_delta(previous: dict[str, Any] | None, current: dict[str, Any]) -> dict[str, Any]:
+    """Compare two table fingerprints.  Pure helper, covered by unit tests."""
+    if not previous:
+        return {"baseline": True, "changed": False, "delta": 0,
+                "changedColumns": [], "rowsChanged": False, "beforeCount": None}
+    before_count = int(previous.get("count") or 0)
+    now_count = int(current.get("count") or 0)
+    before_columns = previous.get("columns") or {}
+    changed_columns = [
+        name for name, value in (current.get("columns") or {}).items()
+        if name in before_columns and before_columns[name] != value
+    ]
+    rows_changed = previous.get("rowChecksum") != current.get("rowChecksum")
+    delta = now_count - before_count
+    return {
+        "baseline": False,
+        "changed": delta != 0 or bool(changed_columns) or rows_changed,
+        "delta": delta,
+        "changedColumns": changed_columns,
+        "rowsChanged": rows_changed,
+        "beforeCount": before_count,
+    }
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def scan_note(text: str) -> None:
+    with _lock:
+        errors = _scan_state.setdefault("errors", [])
+        if len(errors) < 40 and text not in errors:
+            errors.append(text)
+
+
+def record_scan_placeholder(database: str, schema: str, table: str,
+                            field: str, old: Any, new: Any, description: str) -> None:
+    record_activity({
+        "time": now_iso(),
+        "database": database, "schema": schema, "table": table,
+        "field": field, "key": "پویش کامل جدول‌ها", "keyDisplay": "پویش کامل جدول‌ها",
+        "keyValue": {"__scan__": field},
+        "old": old, "new": new,
+        "description": description,
+    })
+
+
+def scan_table(conn, database: str, schema: str, table: str,
+               cols: list[dict[str, Any]], row_count: int) -> dict[str, Any] | None:
+    """Fingerprint one table and report what changed since the previous scan."""
+    token = scan_token(database, schema, table)
+    safe = scan_columns(cols)
+    try:
+        current = read_fingerprint(conn, schema, table, safe)
+    except Exception as exc:  # a broken table must never stop the scan
+        scan_note(f"{schema}.{table}: {exc}")
+        current = {"count": int(row_count or 0), "rowChecksum": None, "columns": {}}
+    current["at"] = now_iso()
+
+    with _lock:
+        previous = _scan_signatures.get(token)
+    delta = signature_delta(previous, current)
+    if delta["baseline"]:
+        with _lock:
+            _scan_state["baselineTables"] = int(_scan_state.get("baselineTables") or 0) + 1
+    pk = [column for column in cols if column.get("primaryKey")]
+    single_pk = pk[0] if len(pk) == 1 and str(pk[0].get("type", "")).lower() in COMPARABLE_TYPES else None
+    mark = (previous or {}).get("mark")
+
+    inserted = 0
+    # New rows are named by the persisted high-water mark.  Checking the mark
+    # does not depend on the row count and costs a single index seek, so it is
+    # done for every scan even when the fingerprint looks unchanged.
+    if single_pk is not None:
+        try:
+            if mark is None:
+                top = top_key(conn, schema, table, single_pk["name"])
+                if top is not None:
+                    current["mark"] = json_value(top)
+            else:
+                records = rows_above_mark(conn, schema, table, cols, single_pk, mark)
+                for record in records:
+                    found = record_new_record(
+                        database, schema, table, record,
+                        description="پویش کامل: رکورد تازه‌ای که بیرون از این برنامه اضافه شد",
+                    )
+                    if found:
+                        inserted += 1
+                if records:
+                    current["mark"] = json_value(records[-1]["key"][single_pk["name"]])
+        except Exception as exc:
+            scan_note(f"{schema}.{table}: {exc}")
+
+    precise = 0
+    if delta["changed"]:
+        identifier = track_id(database, schema, table)
+        with _lock:
+            known = identifier in _tracks
+        if single_pk is not None and int(current["count"]) <= TRACK_ROW_LIMIT:
+            try:
+                if known:
+                    diff = track_changes(conn, database, schema, table)
+                    precise = len(diff.get("changes", []))
+                else:
+                    track_snapshot(conn, database, schema, table)
+            except Exception as exc:
+                scan_note(f"{schema}.{table}: {exc}")
+        if not (inserted or precise):
+            placeholders: list[tuple[str, Any, Any, str]] = []
+            for name in delta["changedColumns"]:
+                placeholders.append((
+                    name, "(نامشخص)", "(تغییر کرد)",
+                    "پویش کامل: مقدار این ستون در جدول تغییر کرد (شناسایی از روی اثر انگشت جدول)",
+                ))
+            if delta["delta"]:
+                placeholders.append((
+                    "(تعداد رکورد)", str(delta["beforeCount"]), str(current["count"]),
+                    "پویش کامل: تعداد رکوردهای این جدول تغییر کرد",
+                ))
+            if not placeholders and delta["rowsChanged"]:
+                placeholders.append((
+                    "(تغییر ردیف‌ها)", "(نامشخص)", "(تغییر کرد)",
+                    "پویش کامل: برخی ردیف‌های این جدول تغییر کرده‌اند",
+                ))
+            for field, old, new, description in placeholders:
+                record_scan_placeholder(database, schema, table, field, old, new, description)
+
+    summary: dict[str, Any] | None = None
+    if delta["changed"] or inserted:
+        summary = {
+            "schema": schema,
+            "table": table,
+            "rowCount": int(current["count"]),
+            "beforeCount": delta["beforeCount"],
+            "delta": delta["delta"],
+            "changedColumns": delta["changedColumns"][:20],
+            "newRecords": inserted,
+            "fieldChanges": precise,
+            "precise": bool(inserted or precise),
+            "primaryKey": single_pk["name"] if single_pk else "",
+        }
+        if not summary["precise"]:
+            summary["note"] = "تغییر شناسایی شد؛ جزئیات ردیف برای این جدول در دسترس نیست (کلید اصلی تک‌ستونی ندارد یا جدول بزرگ‌تر از حد پایش است)."
+
+    current["pk"] = single_pk["name"] if single_pk else ""
+    if previous and previous.get("mark") is not None and "mark" not in current:
+        current["mark"] = previous["mark"]
+    with _lock:
+        _scan_signatures[token] = current
+    return summary
+
+
+def scan_status_payload() -> dict[str, Any]:
+    with _lock:
+        payload = dict(_scan_state)
+        payload["changedTables"] = [dict(item) for item in _scan_state.get("changedTables", [])]
+        payload["errors"] = list(_scan_state.get("errors", []))
+    total = int(payload.get("total") or 0)
+    done = int(payload.get("done") or 0)
+    payload["progress"] = round(done / total * 100) if total else (100 if payload.get("status") == "done" else 0)
+    return payload
+
+
+def run_scan(database: str) -> dict[str, Any]:
+    """Walk every table of one database and report what changed. Blocking."""
+    load_scan_signatures()
+    with _lock:
+        _scan_state.update({
+            "status": "running", "database": database, "startedAt": now_iso(),
+            "finishedAt": "", "total": 0, "done": 0, "current": "",
+            "changedTables": [], "newRecords": 0, "fieldChanges": 0,
+            "baselineTables": 0, "errors": [], "hasResult": False,
+            "message": "در حال خواندن فهرست جدول‌ها…",
+        })
+    started = datetime.now()
+    conn = None
+    try:
+        conn = get_connection(database)
+        counts = read_table_counts(conn)
+        columns_map = read_table_columns(conn)
+        targets = counts[:SCAN_TABLE_LIMIT]
+        with _lock:
+            _scan_state["total"] = len(targets)
+        for index, item in enumerate(targets, start=1):
+            key = f"{item['schema']}.{item['name']}"
+            with _lock:
+                _scan_state["current"] = key
+            try:
+                summary = scan_table(conn, database, item["schema"], item["name"],
+                                      columns_map.get(key) or [], item["rowCount"])
+            except Exception as exc:
+                scan_note(f"{key}: {exc}")
+                summary = None
+            with _lock:
+                _scan_state["done"] = index
+                if summary:
+                    _scan_state["changedTables"].append(summary)
+                    _scan_state["newRecords"] += summary["newRecords"]
+                    _scan_state["fieldChanges"] += summary["fieldChanges"]
+        save_scan_signatures()
+        elapsed = max(0, int((datetime.now() - started).total_seconds()))
+        with _lock:
+            changed_count = len(_scan_state["changedTables"])
+            new_records = _scan_state["newRecords"]
+            _scan_state.update({
+                "status": "done", "current": "", "finishedAt": now_iso(),
+                "hasResult": True, "elapsed": elapsed,
+            })
+            baseline_tables = int(_scan_state.get("baselineTables") or 0)
+            if changed_count:
+                _scan_state["message"] = (
+                    f"پویش کامل تمام شد: {changed_count} جدول تغییر کرده"
+                    + (f" · {new_records} رکورد تازه" if new_records else "")
+                )
+            elif baseline_tables:
+                _scan_state["message"] = (
+                    f"وضعیت پایهٔ {baseline_tables} جدول ثبت شد؛ از این پس پویش، هر تغییر و "
+                    "رکورد تازه‌ای را نسبت به همین لحظه نشان می‌دهد."
+                )
+            else:
+                _scan_state["message"] = "پویش کامل تمام شد: هیچ تغییری نسبت به پویش قبلی پیدا نشد."
+    except Exception as exc:
+        with _lock:
+            _scan_state.update({
+                "status": "error", "current": "", "finishedAt": now_iso(),
+                "message": str(exc), "hasResult": True,
+            })
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return scan_status_payload()
+
+
+def start_scan(database: str) -> dict[str, Any]:
+    """Kick off a background scan; the page then polls /api/scan/status."""
+    global _scan_thread
+    with _lock:
+        running = _scan_state.get("status") == "running"
+    if running:
+        return scan_status_payload()
+    _scan_thread = Thread(target=run_scan, args=(database,), daemon=True, name="holoo-scan")
+    _scan_thread.start()
+    with _lock:
+        _scan_state["status"] = "running"
+        _scan_state["database"] = database
+    return scan_status_payload()
 
 
 @app.after_request
@@ -1442,6 +1801,35 @@ def clear_activity():
         count = len(_activity)
         _activity.clear()
     return jsonify(cleared=True, count=count, databaseChanged=False)
+
+
+@app.post("/api/scan")
+def start_scan_route():
+    """Scan every table of the database and report what changed."""
+    data = request.get_json(silent=True) or {}
+    try:
+        database = ensure_db_name(str(data.get("database", "")))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    if not _connection:
+        return jsonify(error="ابتدا به SQL Server وصل شوید؛ پویش به اتصال فعال نیاز دارد."), 400
+    return jsonify(start_scan(database))
+
+
+@app.get("/api/scan/status")
+def scan_status():
+    return jsonify(scan_status_payload())
+
+
+@app.delete("/api/scan")
+def reset_scan_baseline():
+    """Forget the stored fingerprints so the next scan starts a new baseline."""
+    with _lock:
+        _scan_signatures.clear()
+        _scan_state.update({"status": "idle", "hasResult": False, "changedTables": [],
+                            "done": 0, "total": 0, "current": "", "message": ""})
+    save_scan_signatures()
+    return jsonify(reset=True)
 
 
 @app.get("/api/report.md")
