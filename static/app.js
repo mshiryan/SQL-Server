@@ -14,9 +14,10 @@ const state = {
   primaryKey: [],
   rows: [],
   editing: null,
-  changedOnly: true,
+  changedOnly: false,
   changedColumns: [],
-  activity: [],
+  changes: [],
+  changesFilter: null,
 };
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -84,6 +85,8 @@ $('#connectForm').onsubmit = async (event) => {
     renderDbs();
     msg($('#connectMessage'), `اتصال موفق بود؛ ${data.databases.length} دیتابیس در دسترس است.`);
     toast('اتصال با موفقیت برقرار شد.');
+    showChangesView();
+    await loadChanges();
   } catch (error) {
     state.connected = false;
     $('#connectionBadge').className = 'badge off';
@@ -122,6 +125,12 @@ async function loadTables(database) {
   }
 }
 
+function changeCountFor(schema, table) {
+  const group = state.changes.find((item) =>
+    item.database === state.database && item.schema === schema && item.table === table);
+  return group ? group.fieldCount : 0;
+}
+
 function renderTables() {
   const filter = $('#tableSearch').value.toLowerCase();
   const host = $('#tableList');
@@ -130,8 +139,9 @@ function renderTables() {
     .filter((table) => `${table.schema}.${table.name}`.toLowerCase().includes(filter))
     .forEach((table) => {
       const button = document.createElement('button');
+      const changed = changeCountFor(table.schema, table.name);
       button.className = `table-item ${state.table === table.name && state.schema === table.schema ? 'active' : ''}`;
-      button.innerHTML = `<span>▤</span><span class="table-name">${esc(table.name)}<small>${esc(table.schema)}</small></span><span class="row-num">${Number(table.rowCount).toLocaleString('fa-IR')}</span>`;
+      button.innerHTML = `<span>▤</span><span class="table-name">${esc(table.name)}<small>${esc(table.schema)}</small></span>${changed ? `<span class="change-badge" title="${changed.toLocaleString('fa-IR')} فیلد تغییرکرده">${changed.toLocaleString('fa-IR')} تغییر</span>` : ''}<span class="row-num">${Number(table.rowCount).toLocaleString('fa-IR')}</span>`;
       button.onclick = () => selectTable(table.schema, table.name);
       host.append(button);
     });
@@ -146,23 +156,147 @@ $('#refreshDbs').onclick = () => state.connected && api('/api/databases')
   })
   .catch((error) => toast(error.message, true));
 
+function showChangesView() {
+  $('#welcome').classList.add('hidden');
+  $('#tableView').classList.add('hidden');
+  $('#changesView').classList.remove('hidden');
+}
+
+function showRecordsView() {
+  $('#welcome').classList.add('hidden');
+  $('#changesView').classList.add('hidden');
+  $('#tableView').classList.remove('hidden');
+}
+
 async function selectTable(schema, table) {
   state.schema = schema;
   state.table = table;
+  state.changesFilter = { schema, table };
   state.page = 1;
   state.columns = [];
   state.rows = [];
-  state.activity = [];
   state.changedColumns = [];
-  $('#welcome').classList.add('hidden');
-  $('#tableView').classList.remove('hidden');
   $('#selectedTable').textContent = `${schema}.${table}`;
   $('#crumb').textContent = state.database;
   $('#columnDrawer').classList.add('hidden');
   renderTables();
-  renderActivity();
-  await Promise.all([loadRows(), loadActivity()]);
+  showChangesView();
+  renderChanges();
 }
+
+function openRecords(schema, table) {
+  state.schema = schema;
+  state.table = table;
+  state.page = 1;
+  state.changedOnly = false;
+  $('#selectedTable').textContent = `${schema}.${table}`;
+  $('#crumb').textContent = state.database;
+  $('#columnDrawer').classList.add('hidden');
+  renderTables();
+  showRecordsView();
+  loadRows();
+}
+
+$('#backToChanges').onclick = () => {
+  state.changesFilter = null;
+  showChangesView();
+  renderChanges();
+};
+
+$('#showAllChanges').onclick = () => {
+  state.changesFilter = null;
+  renderChanges();
+};
+
+async function loadChanges() {
+  try {
+    const data = await api('/api/changes');
+    state.changes = data.tables || [];
+    renderChanges();
+    if (state.tables.length) renderTables();
+  } catch (error) {
+    state.changes = [];
+    renderChanges(error.message);
+  }
+}
+
+function renderChanges(error = '') {
+  const host = $('#changesGroups');
+  const countLabel = $('#changesCount');
+  const filtered = state.changesFilter
+    ? state.changes.filter((group) =>
+      group.schema === state.changesFilter.schema && group.table === state.changesFilter.table)
+    : state.changes;
+  $('#showAllChanges').classList.toggle('hidden', !state.changesFilter);
+
+  if (error) {
+    countLabel.textContent = '';
+    host.innerHTML = `<div class="error-text">${esc(error)}</div>`;
+    return;
+  }
+
+  const totalFields = state.changes.reduce((sum, group) => sum + group.fieldCount, 0);
+  countLabel.textContent = state.changes.length
+    ? `${state.changes.length.toLocaleString('fa-IR')} جدول تغییرکرده · ${totalFields.toLocaleString('fa-IR')} فیلد`
+    : '';
+
+  if (!state.changes.length) {
+    host.innerHTML = state.changesFilter
+      ? `<div class="empty-row">برای ${esc(state.changesFilter.schema)}.${esc(state.changesFilter.table)} هنوز تغییری ثبت نشده است. همهٔ رکوردها نمایش داده نمی‌شوند؛ برای ویرایش این جدول، «همهٔ رکوردها» را بزنید.<div class="empty-actions"><button type="button" class="btn subtle" id="emptyOpenRecords">همهٔ رکوردها</button></div></div>`
+      : '<div class="empty-row">هنوز تغییری از طریق این برنامه ثبت نشده است. پس از اولین ویرایش، جدول تغییرکرده و فیلدهای آن با مقدار ثبت‌شده در اینجا نمایش داده می‌شود.</div>';
+    const emptyButton = $('#emptyOpenRecords');
+    if (emptyButton) {
+      emptyButton.onclick = () => openRecords(state.changesFilter.schema, state.changesFilter.table);
+    }
+    return;
+  }
+
+  if (!filtered.length) {
+    host.innerHTML = `<div class="empty-row">برای ${esc(state.changesFilter.schema)}.${esc(state.changesFilter.table)} هنوز تغییری ثبت نشده است. همهٔ رکوردها نمایش داده نمی‌شوند؛ برای ویرایش این جدول، «همهٔ رکوردها» را بزنید.<div class="empty-actions"><button type="button" class="btn subtle" id="emptyOpenRecords">همهٔ رکوردها</button></div></div>`;
+    $('#emptyOpenRecords').onclick = () => openRecords(state.changesFilter.schema, state.changesFilter.table);
+    return;
+  }
+
+  host.innerHTML = filtered.map((group) => `
+    <section class="change-group">
+      <div class="change-group-head">
+        <div>
+          <h3>${esc(group.schema)}.${esc(group.table)} <span class="db-tag">${esc(group.database)}</span></h3>
+          <span class="change-group-meta">${group.fieldCount.toLocaleString('fa-IR')} فیلد تغییرکرده · ${group.recordCount.toLocaleString('fa-IR')} رکورد · آخرین تغییر: ${esc(group.lastChange)}</span>
+        </div>
+        <div class="head-actions">
+          <button type="button" class="btn subtle" data-records-schema="${esc(group.schema)}" data-records-table="${esc(group.table)}">همهٔ رکوردها</button>
+        </div>
+      </div>
+      <div class="change-fields-wrap"><table class="change-fields-table">
+        <thead><tr><th>فیلد تغییرکرده</th><th>کلید رکورد</th><th>مقدار ثبت‌شده</th><th>مقدار قبلی</th><th>زمان</th><th>شرح کار</th></tr></thead>
+        <tbody>${group.changes.map((item) => `<tr><td class="changed-field"><b>${esc(item.field)}</b></td><td>${esc(item.keyDisplay || item.key)}</td><td class="registered-value">${valueHtml(item.new)}</td><td>${valueHtml(item.old)}</td><td>${esc(item.time)}</td><td>${esc(item.description)}</td></tr>`).join('')}</tbody>
+      </table></div>
+    </section>`).join('');
+
+  host.querySelectorAll('[data-records-schema]').forEach((button) => {
+    button.onclick = () => openRecords(button.dataset.recordsSchema, button.dataset.recordsTable);
+  });
+}
+
+async function clearActivityHistory() {
+  if (!window.confirm('فقط نمایش تاریخچه و گزارش برنامه پاک شود؟ هیچ داده‌ای از SQL Server حذف نمی‌شود.')) return;
+  const button = $('#clearActivity');
+  button.disabled = true;
+  try {
+    await api('/api/activity/clear', { method: 'POST' });
+    state.changes = [];
+    renderChanges();
+    if (state.tables.length) renderTables();
+    if (!$('#tableView').classList.contains('hidden') && state.changedOnly) await loadRows();
+    toast('نمایش تاریخچه پاک شد؛ داده‌های دیتابیس دست‌نخورده ماند.');
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+$('#clearActivity').onclick = clearActivityHistory;
 
 async function loadRows() {
   const query = new URLSearchParams({
@@ -281,55 +415,6 @@ $('#schemaBtn').onclick = async () => {
   }
 };
 
-async function loadActivity() {
-  if (!state.database || !state.table) return;
-  const query = new URLSearchParams({
-    database: state.database,
-    schema: state.schema,
-    table: state.table,
-  });
-  try {
-    const data = await api(`/api/activity?${query}`);
-    state.activity = data.activities || [];
-    renderActivity();
-  } catch (error) {
-    state.activity = [];
-    renderActivity(error.message);
-  }
-}
-
-function renderActivity(error = '') {
-  const body = $('#activityBody');
-  $('#activityCount').textContent = error ? '' : `${state.activity.length.toLocaleString('fa-IR')} تغییر اخیر`;
-  if (error) {
-    body.innerHTML = `<tr><td colspan="7" class="error-text">${esc(error)}</td></tr>`;
-    return;
-  }
-  if (!state.activity.length) {
-    body.innerHTML = '<tr><td colspan="7" class="empty-row">هنوز تغییری برای این جدول ثبت نشده است. فقط آخرین مقدار هر فیلد در این فهرست می‌ماند.</td></tr>';
-    return;
-  }
-  body.innerHTML = state.activity.map((item) => `<tr><td>${esc(item.time)}</td><td>${esc(item.database)} · ${esc(item.schema)}.${esc(item.table)}</td><td>${esc(item.keyDisplay || item.key)}</td><td><b>${esc(item.field)}</b></td><td>${valueHtml(item.old)}</td><td>${valueHtml(item.new)}</td><td>${esc(item.description)}</td></tr>`).join('');
-}
-
-async function clearActivityHistory() {
-  if (!window.confirm('فقط نمایش تاریخچه و گزارش برنامه پاک شود؟ هیچ داده‌ای از SQL Server حذف نمی‌شود.')) return;
-  const button = $('#clearActivity');
-  button.disabled = true;
-  try {
-    await api('/api/activity/clear', { method: 'POST' });
-    state.activity = [];
-    renderActivity();
-    if (state.changedOnly) await loadRows();
-    toast('نمایش تاریخچه پاک شد؛ داده‌های دیتابیس دست‌نخورده ماند.');
-  } catch (error) {
-    toast(error.message, true);
-  } finally {
-    button.disabled = false;
-  }
-}
-$('#clearActivity').onclick = clearActivityHistory;
-
 function openEdit(index, field) {
   const row = state.rows[index];
   state.editing = { row, field };
@@ -397,7 +482,8 @@ $('#saveEdit').onclick = async () => {
       }),
     });
     closeModal();
-    await Promise.all([loadRows(), loadActivity()]);
+    await loadChanges();
+    await loadRows();
     toast('تغییر ذخیره شد؛ فقط آخرین مقدار این فیلد در فهرست تغییرات می‌ماند.');
   } catch (error) {
     msg($('#editError'), error.message, true);

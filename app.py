@@ -73,6 +73,44 @@ def public_activity(item: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def grouped_activity(database: str | None = None) -> list[dict[str, Any]]:
+    """Group the latest changes by table for the changed-tables view.
+
+    Only tables that actually changed (i.e. have entries in the activity
+    store) appear here.  Under each table, every changed field is listed
+    with the value registered for it.  Groups are ordered by their most
+    recent change, newest first; fields inside a group are newest first.
+    """
+    items = activity_items(database=database)
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for item in items:
+        key = (
+            str(item.get("database", "")),
+            str(item.get("schema", "dbo")),
+            str(item.get("table", "")),
+        )
+        groups.setdefault(key, []).append(item)
+
+    result: list[dict[str, Any]] = []
+    for (db_name, schema, table), group_items in groups.items():
+        ordered = sorted(group_items, key=lambda i: str(i.get("time", "")), reverse=True)
+        record_tokens = {
+            json.dumps(_activity_key_value(i) or i.get("key", ""), sort_keys=True, default=str)
+            for i in group_items
+        }
+        result.append({
+            "database": db_name,
+            "schema": schema,
+            "table": table,
+            "fieldCount": len(group_items),
+            "recordCount": len(record_tokens),
+            "lastChange": max((str(i.get("time", "")) for i in group_items), default=""),
+            "changes": [public_activity(i) for i in ordered],
+        })
+    result.sort(key=lambda g: g["lastChange"], reverse=True)
+    return result
+
+
 def activity_text(value: Any) -> str:
     if value is None:
         return "NULL"
@@ -381,6 +419,28 @@ def activity():
         return jsonify(error=str(exc)), 400
 
 
+@app.get("/api/changes")
+def changes():
+    """Changed tables with their changed fields and registered values.
+
+    This is the default view: only tables that recently changed are
+    returned, each with the list of fields changed in it and the value
+    registered for each field.
+    """
+    try:
+        database = request.args.get("database")
+        if database is not None:
+            ensure_db_name(database)
+        tables = grouped_activity(database=database)
+        return jsonify(
+            tables=tables,
+            count=sum(table["fieldCount"] for table in tables),
+            tableCount=len(tables),
+        )
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
 @app.post("/api/activity/clear")
 def clear_activity():
     """Clear only the program's display/report history, never SQL Server data."""
@@ -392,7 +452,7 @@ def clear_activity():
 
 @app.get("/api/report.md")
 def report():
-    items = activity_items()
+    tables = grouped_activity()
     lines = [
         "# گزارش تغییرات دیتابیس SQL Server",
         "",
@@ -400,20 +460,27 @@ def report():
         "",
         "> فقط آخرین تغییر هر فیلد نمایش داده می‌شود؛ پاک کردن تاریخچه تأثیری بر داده‌های دیتابیس ندارد.",
         "",
-        "| زمان | دیتابیس | جدول | فیلد | کلید رکورد | مقدار قبلی | مقدار جدید | شرح کار |",
-        "|---|---|---|---|---|---|---|---|",
     ]
-    for item in items:
-        table_name = f"{item.get('schema', 'dbo')}.{item.get('table', '')}"
-        values = [
-            item.get("time", ""), item.get("database", ""), table_name,
-            item.get("field", ""), item.get("keyDisplay") or item.get("key", ""),
-            item.get("old"), item.get("new"), item.get("description", ""),
+    if not tables:
+        lines += ["هنوز تغییری از طریق این برنامه ثبت نشده است."]
+    for table in tables:
+        lines += [
+            f"## {table['schema']}.{table['table']} ({table['database']})",
+            "",
+            f"{table['fieldCount']} فیلد تغییرکرده در {table['recordCount']} رکورد · آخرین تغییر: {table['lastChange']}",
+            "",
+            "| زمان | فیلد | کلید رکورد | مقدار قبلی | مقدار جدید | شرح کار |",
+            "|---|---|---|---|---|---|",
         ]
-        cells = [activity_text(value).replace("|", "\\|").replace("\n", " ") for value in values]
-        lines.append("| " + " | ".join(cells) + " |")
-    if not items:
-        lines += ["", "هنوز تغییری از طریق این برنامه ثبت نشده است."]
+        for item in table["changes"]:
+            values = [
+                item.get("time", ""), item.get("field", ""),
+                item.get("keyDisplay") or item.get("key", ""),
+                item.get("old"), item.get("new"), item.get("description", ""),
+            ]
+            cells = [activity_text(value).replace("|", "\\|").replace("\n", " ") for value in values]
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
     return send_file(
         BytesIO(("\n".join(lines) + "\n").encode("utf-8")),
         mimetype="text/markdown; charset=utf-8", as_attachment=True,
