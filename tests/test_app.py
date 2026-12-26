@@ -33,8 +33,16 @@ class AppTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self._old_config_env = os.environ.get('SQLMON_CONFIG_PATH')
         os.environ['SQLMON_CONFIG_PATH'] = str(Path(self._tmp.name) / 'session.json')
+        os.environ['SQLMON_MARKS_PATH'] = str(Path(self._tmp.name) / 'marks.json')
+        webapp._table_counts.clear()
+        webapp._row_marks.clear()
+        webapp._marks_loaded = False
 
     def tearDown(self):
+        os.environ.pop('SQLMON_MARKS_PATH', None)
+        webapp._row_marks.clear()
+        webapp._table_counts.clear()
+        webapp._marks_loaded = False
         if self._old_config_env is None:
             os.environ.pop('SQLMON_CONFIG_PATH', None)
         else:
@@ -423,6 +431,94 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/changes').json['tables'], [])
         self.assertIn('HOLO001.dbo.ARTICLE', webapp._watches)
         webapp._watches.clear()
+
+    def run_detection(self, counts, records=None, top='0201006'):
+        conn = FakeConnection([FakeCursor(first=(top,)) for _ in range(4)])
+        with patch.object(webapp, 'read_table_counts', return_value=counts), \
+                patch.object(webapp, 'read_table_columns',
+                             return_value={'dbo.ARTICLE': self.watch_metadata()}), \
+                patch.object(webapp, 'get_connection', return_value=conn), \
+                patch.object(webapp, 'rows_above_mark', return_value=records or []), \
+                patch.object(webapp, 'save_marks'):
+            return self.client.get('/api/changed-tables?database=HOLO001')
+
+    def article_rows(self, count):
+        return [{'schema': 'dbo', 'name': 'ARTICLE', 'rowCount': count}]
+
+    def article_record(self, code='0201007', name='نوشابه جدید'):
+        return {
+            'key': {'A_Code': code}, 'keyDisplay': f'A_Code={code}',
+            'fields': [{'name': 'A_Code', 'value': code}, {'name': 'A_Name', 'value': name}],
+            'fieldCount': 2, 'columnCount': 3,
+        }
+
+    def test_automatic_monitor_first_poll_only_takes_a_baseline(self):
+        response = self.run_detection(self.article_rows(6))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json['baselineCreated'])
+        self.assertEqual(response.json['newCount'], 0)
+        self.assertEqual(response.json['watchedTables'], 1)
+        self.assertIn('HOLO001.dbo.ARTICLE', webapp._row_marks)
+
+    def test_automatic_monitor_finds_a_record_added_after_the_baseline(self):
+        self.run_detection(self.article_rows(6))
+        webapp._activity.clear()
+        found = self.run_detection(self.article_rows(7), [self.article_record()])
+        self.assertEqual(found.json['newCount'], 1)
+        table = found.json['tables'][0]
+        self.assertEqual(table['table'], 'ARTICLE')
+        self.assertEqual(table['delta'], 1)
+        self.assertEqual(table['records'][0]['keyDisplay'], 'A_Code=0201007')
+
+        changed = self.client.get('/api/changes').json['tables']
+        self.assertEqual(len(changed), 1)
+        self.assertEqual(changed[0]['table'], 'ARTICLE')
+        self.assertEqual(changed[0]['changes'][0]['field'], '(رکورد جدید)')
+        self.assertEqual(changed[0]['changes'][0]['keyDisplay'], 'A_Code=0201007')
+
+    def test_automatic_monitor_finds_records_added_while_the_app_was_closed(self):
+        self.run_detection(self.article_rows(6))
+        self.assertTrue(webapp._row_marks)
+        saved = dict(webapp._row_marks)
+
+        # Simulate a restart: marks survive on disk, in-memory state does not.
+        webapp._table_counts.clear()
+        webapp._row_marks.clear()
+        webapp._marks_loaded = False
+        os.environ['SQLMON_MARKS_PATH'] = str(Path(self._tmp.name) / 'marks.json')
+        with open(os.environ['SQLMON_MARKS_PATH'], 'w', encoding='utf-8') as handle:
+            json.dump(saved, handle)
+        webapp._activity.clear()
+
+        found = self.run_detection(self.article_rows(9), [self.article_record()])
+        self.assertFalse(found.json['baselineCreated'])
+        self.assertEqual(found.json['newCount'], 1)
+
+    def test_automatic_monitor_ignores_tables_that_did_not_grow(self):
+        self.run_detection(self.article_rows(6))
+        response = self.run_detection(self.article_rows(6))
+        self.assertFalse(response.json['baselineCreated'])
+        self.assertEqual(response.json['tables'], [])
+        self.assertEqual(response.json['newCount'], 0)
+
+    def test_automatic_monitor_skips_tables_without_a_comparable_key(self):
+        columns = {'dbo.LOG': [
+            {'name': 'a', 'type': 'int', 'primaryKey': True},
+            {'name': 'b', 'type': 'int', 'primaryKey': True},
+        ]}
+        conn = FakeConnection([FakeCursor(first=(1,)) for _ in range(4)])
+        with patch.object(webapp, 'read_table_columns', return_value=columns), \
+                patch.object(webapp, 'get_connection', return_value=conn), \
+                patch.object(webapp, 'save_marks'):
+            with patch.object(webapp, 'read_table_counts',
+                              return_value=[{'schema': 'dbo', 'name': 'LOG', 'rowCount': 3}]):
+                self.client.get('/api/changed-tables?database=HOLO001')
+            with patch.object(webapp, 'read_table_counts',
+                              return_value=[{'schema': 'dbo', 'name': 'LOG', 'rowCount': 4}]):
+                response = self.client.get('/api/changed-tables?database=HOLO001')
+        self.assertEqual(response.json['newCount'], 0)
+        self.assertEqual(response.json['tables'][0]['table'], 'LOG')
+        self.assertIn('کلید اصلی', response.json['tables'][0]['note'])
 
     def test_watch_can_be_stopped(self):
         webapp._watches['HOLO001.dbo.ARTICLE'] = {'tokens': set(), 'count': 0, 'time': 'x', 'pk': ['A_Code']}
