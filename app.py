@@ -13,7 +13,7 @@ from io import BytesIO
 
 # Bumped whenever templates/static change, so the page can tell whether the
 # browser is running an older HTML together with a newer app.js.
-APP_VERSION = "4.2.0"
+APP_VERSION = "4.3.0"
 
 app = Flask(__name__)
 app.config.update(JSON_SORT_KEYS=False, MAX_CONTENT_LENGTH=2 * 1024 * 1024)
@@ -554,6 +554,216 @@ def store_watch(database, schema, table, tokens, pk, cols) -> dict[str, Any]:
 def start_watch(conn, database, schema, table) -> dict[str, Any]:
     tokens, pk, cols = read_key_set(conn, database, schema, table)
     return store_watch(database, schema, table, tokens, pk, cols)
+
+
+# ---------------------------------------------------------------------------
+# Row-level change tracking for the table that is open
+#
+# Editing a record (a Holoo price fix) does not add a row, so the row-count
+# watcher cannot see it.  For the table the user is looking at we keep the
+# SQL-side checksum of every row; a poll compares the checksums and, only when
+# one differs, reads that single row and reports the changed fields with their
+# old and new value.  One cheap scan per poll, nothing written to SQL Server.
+# ---------------------------------------------------------------------------
+_tracks: dict[str, dict[str, Any]] = {}
+TRACK_ROW_LIMIT = 50_000
+TRACK_CHANGE_LIMIT = 50
+TRACK_COLUMN_LIMIT = 200
+TRACK_KEEP = 3
+SKIP_TYPES = {
+    "text", "ntext", "image", "xml", "timestamp", "rowversion",
+    "geography", "geometry", "hierarchyid", "sql_variant",
+}
+
+
+def track_id(database: str, schema: str, table: str) -> str:
+    return f"{database}.{schema}.{table}"
+
+
+def trackable_columns(cols: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    usable = [c for c in cols if str(c.get("type", "")).lower() not in SKIP_TYPES]
+    return usable[:TRACK_COLUMN_LIMIT]
+
+
+def row_signatures(conn, schema: str, table: str, cols: list[dict[str, Any]], pk_name: str):
+    """Checksum of every row, keyed by its primary key (one table scan)."""
+    expression = ", ".join(quote_identifier(c["name"]) for c in cols)
+    qtable = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    rows = conn.cursor().execute(
+        f"SELECT {quote_identifier(pk_name)}, BINARY_CHECKSUM({expression}) FROM {qtable}"
+    ).fetchall()
+    return {key_token([json_value(row[0])]): int(row[1] or 0) for row in rows}
+
+
+def fetch_row_values(conn, schema: str, table: str, cols: list[dict[str, Any]],
+                     pk_name: str, tokens: list[str]) -> dict[str, dict[str, Any]]:
+    """Read the non-empty values of the rows that changed."""
+    if not tokens:
+        return {}
+    names = [c["name"] for c in cols]
+    qtable = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    select = ", ".join(quote_identifier(name) for name in names)
+    conditions = " OR ".join(
+        f"{quote_identifier(pk_name)}=?" for _ in tokens
+    )
+    params = [json.loads(token)[0] for token in tokens]
+    rows = conn.cursor().execute(
+        f"SELECT {select} FROM {qtable} WHERE {conditions}", tuple(params)
+    ).fetchall()
+    result: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        values = {name: json_value(value) for name, value in zip(names, row)}
+        result[key_token([values[pk_name]])] = values
+    return result
+
+
+def trimmed_values(values: dict[str, Any], cols: list[dict[str, Any]]) -> dict[str, Any]:
+    """Keep only the fields that actually hold something."""
+    return {
+        column["name"]: values[column["name"]]
+        for column in cols
+        if values.get(column["name"]) is not None and str(values[column["name"]]).strip() != ""
+    }
+
+
+def track_snapshot(conn, database: str, schema: str, table: str) -> dict[str, Any]:
+    cols = get_table_metadata(conn, database, schema, table)
+    pk = [column for column in cols if column["primaryKey"]]
+    if len(pk) != 1:
+        raise ValueError("این جدول کلید اصلی تک‌ستونی ندارد؛ پایش تغییر رکورد ممکن نیست.")
+    pk_name = pk[0]["name"]
+    usable = trackable_columns(cols)
+    if not usable:
+        raise ValueError("ستون قابل‌مقایسه‌ای برای پایش این جدول پیدا نشد.")
+    qtable = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    total = conn.cursor().execute(f"SELECT COUNT_BIG(*) FROM {qtable}").fetchone()[0]
+    if int(total) > TRACK_ROW_LIMIT:
+        raise ValueError(
+            f"این جدول {int(total):,} رکورد دارد؛ پایش تغییر برای بیش از "
+            f"{TRACK_ROW_LIMIT:,} رکورد مناسب نیست."
+        )
+    signatures = row_signatures(conn, schema, table, usable, pk_name)
+    values = fetch_row_values(conn, schema, table, usable, pk_name, list(signatures))
+    entry = {
+        "database": database, "schema": schema, "table": table,
+        "pk": pk_name, "columns": usable,
+        "signatures": signatures,
+        "values": {token: trimmed_values(row, usable) for token, row in values.items()},
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "count": len(signatures),
+    }
+    identifier = track_id(database, schema, table)
+    with _lock:
+        _tracks[identifier] = entry
+        # keep memory bounded: only the most recently used tables stay tracked
+        while len(_tracks) > TRACK_KEEP:
+            candidates = [key for key in _tracks if key != identifier]
+            if not candidates:
+                break
+            _tracks.pop(min(candidates, key=lambda key: _tracks[key]["time"]), None)
+    return {
+        "tracking": True, "database": database, "schema": schema, "table": table,
+        "rowCount": entry["count"], "time": entry["time"],
+        "primaryKey": pk_name, "columnCount": len(usable),
+        "added": 0, "changed": 0, "removed": 0, "changes": [],
+    }
+
+
+def track_changes(conn, database: str, schema: str, table: str) -> dict[str, Any]:
+    with _lock:
+        track = _tracks.get(track_id(database, schema, table))
+    if not track:
+        return {"tracking": False}
+    usable = track["columns"]
+    pk_name = track["pk"]
+    signatures = row_signatures(conn, schema, table, usable, pk_name)
+    old = track["signatures"]
+    added = [token for token in signatures if token not in old]
+    removed = [token for token in old if token not in signatures]
+    changed = [token for token in signatures if token in old and signatures[token] != old[token]]
+
+    changes: list[dict[str, Any]] = []
+    touched = (added + changed)[:TRACK_CHANGE_LIMIT]
+    current = fetch_row_values(conn, schema, table, usable, pk_name, touched)
+    key_display = lambda token: f"{pk_name}={activity_text(json.loads(token)[0])}"  # noqa: E731
+
+    for token in added[:TRACK_CHANGE_LIMIT]:
+        values = current.get(token, {})
+        trimmed = trimmed_values(values, usable)
+        key_value = {pk_name: json_value(json.loads(token)[0])}
+        summary = ", ".join(f"{name}={activity_text(value)}" for name, value in list(trimmed.items())[:3])
+        record_new_record(database, schema, table, {
+            "key": key_value, "keyDisplay": key_display(token),
+            "fields": [{"name": name, "value": value} for name, value in trimmed.items()],
+        })
+        changes.append({
+            "type": "insert", "field": "(رکورد جدید)", "keyDisplay": key_display(token),
+            "old": None, "new": summary,
+        })
+        track["values"][token] = trimmed
+
+    for token in changed[:TRACK_CHANGE_LIMIT]:
+        values = trimmed_values(current.get(token, {}), usable)
+        previous = track["values"].get(token, {})
+        key_value = {pk_name: json_value(json.loads(token)[0])}
+        display = key_display(token)
+        for name, value in values.items():
+            before = previous.get(name)
+            if before == value:
+                continue
+            record_activity({
+                "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "database": database, "schema": schema, "table": table,
+                "field": name, "key": str(key_value), "keyDisplay": display,
+                "keyValue": key_value, "old": before, "new": value,
+                "description": "تغییر شناسایی‌شده در نرم‌افزار هلو/SSMS",
+            })
+            changes.append({
+                "type": "update", "field": name, "keyDisplay": display,
+                "old": before, "new": value,
+            })
+        for name in previous:
+            if name in values:
+                continue
+            record_activity({
+                "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "database": database, "schema": schema, "table": table,
+                "field": name, "key": str(key_value), "keyDisplay": display,
+                "keyValue": key_value, "old": previous[name], "new": None,
+                "description": "این فیلد خالی شد (شناسایی خودکار)",
+            })
+            changes.append({
+                "type": "update", "field": name, "keyDisplay": display,
+                "old": previous[name], "new": None,
+            })
+        track["values"][token] = values
+
+    for token in removed[:TRACK_CHANGE_LIMIT]:
+        key_value = {pk_name: json_value(json.loads(token)[0])}
+        record_activity({
+            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "database": database, "schema": schema, "table": table,
+            "field": "(حذف رکورد)", "key": str(key_value), "keyDisplay": key_display(token),
+            "keyValue": key_value, "old": key_display(token), "new": None,
+            "description": "این رکورد حذف شد (شناسایی خودکار)",
+        })
+        changes.append({
+            "type": "delete", "field": "(حذف رکورد)", "keyDisplay": key_display(token),
+            "old": key_display(token), "new": None,
+        })
+        track["values"].pop(token, None)
+
+    with _lock:
+        track["signatures"] = signatures
+        track["time"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        track["count"] = len(signatures)
+
+    return {
+        "tracking": True, "database": database, "schema": schema, "table": table,
+        "rowCount": len(signatures),
+        "added": len(added), "changed": len(changed), "removed": len(removed),
+        "changes": changes,
+    }
 
 
 def read_table_counts(conn) -> list[dict[str, Any]]:
@@ -1151,6 +1361,51 @@ def check_watch():
         return jsonify(error=str(exc)), 400
     except Exception as exc:
         return jsonify(error=str(exc)), 503
+
+
+@app.post("/api/track")
+def create_track():
+    """Start watching one table for edits, deletes and inserts."""
+    data = request.get_json(silent=True) or {}
+    try:
+        database = ensure_db_name(str(data.get("database", "")))
+        schema, table = str(data.get("schema", "dbo")), str(data.get("table", ""))
+        with get_connection(database) as conn:
+            payload = track_snapshot(conn, database, schema, table)
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(error=str(exc)), 503
+
+
+@app.get("/api/track/check")
+def check_track():
+    """Report the fields that changed in the tracked table since the last poll."""
+    try:
+        database = ensure_db_name(request.args.get("database", ""))
+        schema = request.args.get("schema", "dbo")
+        table = request.args.get("table", "")
+        with get_connection(database) as conn:
+            payload = track_changes(conn, database, schema, table)
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(error=str(exc)), 503
+
+
+@app.delete("/api/track")
+def stop_track():
+    data = request.get_json(silent=True) or {}
+    try:
+        database = ensure_db_name(str(data.get("database", "")))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    identifier = track_id(database, str(data.get("schema", "dbo")), str(data.get("table", "")))
+    with _lock:
+        stopped = _tracks.pop(identifier, None) is not None
+    return jsonify(stopped=stopped)
 
 
 @app.get("/api/changed-tables")

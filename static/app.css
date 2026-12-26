@@ -244,6 +244,7 @@ footer span{padding:0 7px;color:#c5cbd4}
 .watch-status.on{background:#eefaf3;border-color:#cdeeda;color:#1f7a4f;font-weight:600}
 .watch-status.off{background:#f7f8fa;border-color:#eceff4;color:#a2abb9}
 .watch-status::before{content:'●';margin-left:5px;font-size:8px;vertical-align:middle}
+#trackStatus{margin:0 0 10px}
 
 /* stale page / version mismatch banner */
 .version-warning{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:0 0 14px;padding:12px 15px;border-radius:12px;background:#fff8e6;border:1px solid #f3dfae;color:#7a5a15;font-size:11.5px;line-height:1.9}
