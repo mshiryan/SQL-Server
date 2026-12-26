@@ -60,6 +60,9 @@ const state = {
   dbTimer: null,
   dbPollBusy: false,
   lastPollAt: '',
+  trackTimer: null,
+  trackBusy: false,
+  trackState: null,
 };
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -103,7 +106,7 @@ function toast(text, error = false) {
 
 /* ---------- page/version handshake ---------- */
 
-const APP_VERSION = '4.2.0';
+const APP_VERSION = '4.3.0';
 
 function showVersionBanner(pageVersion, serverVersion) {
   if (document.getElementById('versionWarning')) return;
@@ -258,6 +261,9 @@ on('#disconnectBtn', 'click', async () => {
   state.lastPollAt = '';
   stopWatchPolling();
   stopDatabasePolling();
+  stopTableTracking();
+  state.trackState = null;
+  renderTrackStatus();
   renderWatchStatus();
   setConnectedBadge(false);
   $('#dbList').innerHTML = '<div class="placeholder">برای شروع، ابتدا به سرور وصل شوید.</div>';
@@ -330,6 +336,96 @@ async function restoreSession() {
       `${error.message} مشخصات از قبل پر شده است؛ رمز را بررسی و «تست اتصال» را بزنید.`,
       true);
   }
+}
+
+/* ---------- row-level tracking of the open table ----------
+ * Editing a record does not add a row, so the count watcher cannot see it.
+ * For the table that is open we keep the SQL checksum of every row and read
+ * only the rows whose checksum changed, reporting the changed fields with
+ * their old and new value.
+ */
+function stopTableTracking() {
+  if (state.trackTimer) {
+    clearInterval(state.trackTimer);
+    state.trackTimer = null;
+  }
+}
+
+async function startTableTracking(schema, table) {
+  stopTableTracking();
+  state.trackState = { loading: true, schema, table };
+  renderTrackStatus();
+  try {
+    const data = await api('/api/track', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ database: state.database, schema, table }),
+    });
+    state.trackState = { ...data, ok: true };
+  } catch (error) {
+    state.trackState = { ok: false, error: error.message, schema, table };
+  }
+  renderTrackStatus();
+  if (state.trackState?.ok) {
+    state.trackTimer = setInterval(() => checkTableTracking(true), 12000);
+  }
+}
+
+async function checkTableTracking(silent = false) {
+  const track = state.trackState;
+  if (!track?.ok || state.trackBusy || !state.connected) return;
+  state.trackBusy = true;
+  try {
+    const query = new URLSearchParams({
+      database: state.database, schema: track.schema, table: track.table,
+    });
+    const data = await api(`/api/track/check?${query}`);
+    if (!data.tracking) {
+      await startTableTracking(track.schema, track.table);
+      return;
+    }
+    const total = (data.added || 0) + (data.changed || 0) + (data.removed || 0);
+    if (total > 0) {
+      state.trackState = { ...track, lastChangeAt: new Date().toISOString(), lastChange: data };
+      await loadChanges();
+      const sample = (data.changes || []).slice(0, 2)
+        .map((change) => `${change.field}: ${change.old ?? 'NULL'} → ${change.new ?? 'NULL'}`)
+        .join(' · ');
+      toast(`تغییر در ${track.schema}.${track.table} شناسایی شد${sample ? ` — ${sample}` : ''}`);
+    } else if (!silent) {
+      toast('هیچ تغییری در این جدول پیدا نشد.');
+    }
+    renderTrackStatus();
+  } catch (error) {
+    if (!silent) toast(error.message, true);
+  } finally {
+    state.trackBusy = false;
+  }
+}
+
+function renderTrackStatus() {
+  const host = $('#trackStatus');
+  if (!host) return;
+  const track = state.trackState;
+  if (!track || !state.connected) {
+    host.className = 'watch-status off';
+    host.textContent = 'پایش تغییر این جدول: غیرفعال';
+    return;
+  }
+  if (track.loading) {
+    host.className = 'watch-status';
+    host.textContent = 'پایش تغییر: در حال آماده‌سازی…';
+    return;
+  }
+  if (!track.ok) {
+    host.className = 'watch-status off';
+    host.textContent = `پایش تغییر این جدول ممکن نیست: ${track.error || ''}`;
+    return;
+  }
+  host.className = 'watch-status on';
+  host.textContent = track.lastChangeAt
+    ? `پایش تغییر ${track.schema}.${track.table} فعال · آخرین تغییر ${formatWhen(track.lastChangeAt)}`
+    : `پایش تغییر ${track.schema}.${track.table} فعال (${fa(track.rowCount)} رکورد) · هر ۱۲ ثانیه بررسی می‌شود`;
 }
 
 /* ---------- automatic database monitoring ----------
@@ -548,9 +644,11 @@ async function selectTable(schema, table) {
   } else {
     renderChanges();
   }
+  startTableTracking(schema, table);
 }
 
 async function openRecords(schema, table, changedOnly = true) {
+  startTableTracking(schema, table);
   state.schema = schema;
   state.table = table;
   state.page = 1;

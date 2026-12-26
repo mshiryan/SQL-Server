@@ -37,6 +37,7 @@ class AppTests(unittest.TestCase):
         webapp._table_counts.clear()
         webapp._row_marks.clear()
         webapp._marks_loaded = False
+        webapp._tracks.clear()
 
     def tearDown(self):
         os.environ.pop('SQLMON_MARKS_PATH', None)
@@ -519,6 +520,113 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.json['newCount'], 0)
         self.assertEqual(response.json['tables'][0]['table'], 'LOG')
         self.assertIn('کلید اصلی', response.json['tables'][0]['note'])
+
+    def track_columns(self):
+        return [
+            {'name': 'A_Code', 'type': 'varchar', 'primaryKey': True},
+            {'name': 'A_Name', 'type': 'nvarchar', 'primaryKey': False},
+            {'name': 'Sel_Price', 'type': 'float', 'primaryKey': False},
+        ]
+
+    def start_track_for_article(self, signature=None, values=None):
+        columns = self.track_columns()
+        signature = signature if signature is not None else {'["0201002"]': 111}
+        values = values if values is not None else {'["0201002"]': {'A_Code': '0201002', 'A_Name': 'پفک', 'Sel_Price': 1500000}}
+        conn = FakeConnection([FakeCursor(first=(1,)), FakeCursor()])
+        with patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'get_connection', return_value=conn), \
+                patch.object(webapp, 'row_signatures', return_value=signature), \
+                patch.object(webapp, 'fetch_row_values', return_value=values):
+            response = self.client.post('/api/track',
+                                        json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'ARTICLE'})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        return response
+
+    def check_track(self, signature, values):
+        columns = self.track_columns()
+        conn = FakeConnection([FakeCursor() for _ in range(3)])
+        with patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'get_connection', return_value=conn), \
+                patch.object(webapp, 'row_signatures', return_value=signature), \
+                patch.object(webapp, 'fetch_row_values', return_value=values):
+            return self.client.get('/api/track/check?database=HOLO001&schema=dbo&table=ARTICLE')
+
+    def test_tracking_detects_an_edit_with_the_changed_fields_and_values(self):
+        webapp._activity.clear()
+        self.start_track_for_article()
+        self.assertEqual(self.client.get('/api/changes').json['tables'], [])
+
+        # Same record, edited price in Holoo: checksum changes, values differ.
+        edited = {'["0201002"]': {'A_Code': '0201002', 'A_Name': 'پفک', 'Sel_Price': 2000000}}
+        response = self.check_track({'["0201002"]': 999}, edited)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual(response.json['changed'], 1)
+        self.assertEqual(response.json['added'], 0)
+        change = response.json['changes'][0]
+        self.assertEqual(change['field'], 'Sel_Price')
+        self.assertEqual(change['old'], 1500000)
+        self.assertEqual(change['new'], 2000000)
+        self.assertEqual(change['keyDisplay'], 'A_Code=0201002')
+
+        tables = self.client.get('/api/changes').json['tables']
+        self.assertEqual(tables[0]['table'], 'ARTICLE')
+        self.assertEqual(tables[0]['changes'][0]['field'], 'Sel_Price')
+        self.assertEqual(tables[0]['changes'][0]['new'], 2000000)
+
+        # A second poll without changes must not report anything again.
+        again = self.check_track({'["0201002"]': 999}, edited)
+        self.assertEqual((again.json['added'], again.json['changed'], again.json['removed']), (0, 0, 0))
+
+    def test_tracking_detects_a_new_row_and_a_deleted_row(self):
+        webapp._activity.clear()
+        self.start_track_for_article()
+        added_values = {'["0201007"]': {'A_Code': '0201007', 'A_Name': 'چی‌پس', 'Sel_Price': 2000000}}
+        response = self.check_track({'["0201002"]': 111, '["0201007"]': 222}, added_values)
+        self.assertEqual(response.json['added'], 1)
+        self.assertEqual(response.json['changes'][0]['type'], 'insert')
+        self.assertEqual(response.json['changes'][0]['keyDisplay'], 'A_Code=0201007')
+
+        removed = self.check_track({'["0201007"]': 222}, {})
+        self.assertEqual(removed.json['removed'], 1)
+        self.assertEqual(removed.json['changes'][0]['field'], '(حذف رکورد)')
+        fields = {change['field'] for table in self.client.get('/api/changes').json['tables']
+                  for change in table['changes']}
+        self.assertIn('(رکورد جدید)', fields)
+        self.assertIn('(حذف رکورد)', fields)
+
+    def test_tracking_refuses_a_table_without_a_single_primary_key(self):
+        columns = [{'name': 'a', 'type': 'int', 'primaryKey': True},
+                   {'name': 'b', 'type': 'int', 'primaryKey': True}]
+        conn = FakeConnection([FakeCursor(first=(1,))])
+        with patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'get_connection', return_value=conn):
+            response = self.client.post('/api/track',
+                                        json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'LOG'})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('کلید اصلی', response.json['error'])
+
+    def test_tracking_refuses_a_very_large_table(self):
+        columns = self.track_columns()
+        conn = FakeConnection([FakeCursor(first=(webapp.TRACK_ROW_LIMIT + 1,))])
+        with patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'get_connection', return_value=conn):
+            response = self.client.post('/api/track',
+                                        json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'FactorB'})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('رکورد', response.json['error'])
+
+    def test_tracking_only_keeps_the_most_recent_tables(self):
+        webapp._tracks.clear()
+        for index in range(webapp.TRACK_KEEP + 1):
+            webapp._tracks[f'HOLO001.dbo.T{index}'] = {
+                'database': 'HOLO001', 'schema': 'dbo', 'table': f'T{index}',
+                'pk': 'id', 'columns': [], 'signatures': {}, 'values': {},
+                'time': f'2025-01-0{index + 1}T10:00:00+00:00', 'count': 0,
+            }
+        self.start_track_for_article()
+        self.assertLessEqual(len(webapp._tracks), webapp.TRACK_KEEP)
+        self.assertIn('HOLO001.dbo.ARTICLE', webapp._tracks)
+        webapp._tracks.clear()
 
     def test_watch_can_be_stopped(self):
         webapp._watches['HOLO001.dbo.ARTICLE'] = {'tokens': set(), 'count': 0, 'time': 'x', 'pk': ['A_Code']}
