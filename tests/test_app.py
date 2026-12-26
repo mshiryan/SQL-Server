@@ -449,6 +449,19 @@ class AppTests(unittest.TestCase):
             'columnCount': 3,
         }]
 
+    def test_home_exposes_the_app_version_for_the_stale_page_check(self):
+        response = self.client.get('/')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(f'data-app-version="{webapp.APP_VERSION}"'.encode(), response.data)
+        version = self.client.get('/api/version')
+        self.assertEqual(version.status_code, 200)
+        self.assertEqual(version.json['version'], webapp.APP_VERSION)
+
+    def test_sidebar_changed_tables_controls_are_rendered(self):
+        page = self.client.get('/').get_data(as_text=True)
+        for element_id in ('sideChangedBtn', 'sideAllBtn', 'sideClearBtn', 'newRecordsModeBtn'):
+            self.assertIn(f'id="{element_id}"', page)
+
     def test_html_and_assets_are_not_cached(self):
         for path in ('/', '/static/app.js'):
             response = self.client.get(path)

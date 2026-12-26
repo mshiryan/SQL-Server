@@ -11,6 +11,10 @@ from typing import Any
 from flask import Flask, jsonify, make_response, render_template, request, send_file
 from io import BytesIO
 
+# Bumped whenever templates/static change, so the page can tell whether the
+# browser is running an older HTML together with a newer app.js.
+APP_VERSION = "4.1.0"
+
 app = Flask(__name__)
 app.config.update(JSON_SORT_KEYS=False, MAX_CONTENT_LENGTH=2 * 1024 * 1024)
 _lock = RLock()
@@ -512,7 +516,14 @@ def prevent_stale_assets(response):
 
 @app.get("/")
 def home():
-    return render_template("index.html", static_version=_STATIC_VERSION)
+    return render_template("index.html", static_version=_STATIC_VERSION,
+                           app_version=APP_VERSION)
+
+
+@app.get("/api/version")
+def version():
+    """Lets the page detect a stale index.html next to a newer app.js."""
+    return jsonify(version=APP_VERSION, staticVersion=_STATIC_VERSION)
 
 
 @app.post("/api/connect")
