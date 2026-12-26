@@ -67,6 +67,8 @@ const state = {
   lastTrackCheckAt: '',
   lastDetection: null,
   detectedCount: 0,
+  scan: null,
+  scanTimer: null,
 };
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -110,7 +112,7 @@ function toast(text, error = false) {
 
 /* ---------- page/version handshake ---------- */
 
-const APP_VERSION = '4.5.0';
+const APP_VERSION = '4.6.0';
 
 function showVersionBanner(pageVersion, serverVersion) {
   if (document.getElementById('versionWarning')) return;
@@ -385,10 +387,12 @@ function renderLiveBar() {
   const meta = checkAge ? `آخرین بررسی: ${checkAge}` : '';
 
   if (detection) {
-    const values = `${detection.field}: ${detection.old ?? 'NULL'} → ${detection.new ?? 'NULL'}`;
-    setLiveBar('detected', '✔ تغییر شناسایی شد',
-      `${detection.schema}.${detection.table} · ${detection.keyDisplay || ''} · ${values} · ${formatWhen(detection.at)}`,
-      meta);
+    const values = detection.detail || `${detection.field}: ${detection.old ?? 'NULL'} → ${detection.new ?? 'NULL'}`;
+    const parts = [
+      `${detection.schema}.${detection.table}`,
+      detection.keyDisplay, values, formatWhen(detection.at),
+    ].filter(Boolean);
+    setLiveBar('detected', '✔ تغییر شناسایی شد', parts.join(' · '), meta);
     return;
   }
 
@@ -418,7 +422,7 @@ function noteDetection(change) {
     at: new Date().toISOString(),
     schema: change.schema, table: change.table,
     field: change.field, old: change.old, new: change.new,
-    keyDisplay: change.keyDisplay,
+    keyDisplay: change.keyDisplay, detail: change.detail || '',
   };
   state.detectedCount += 1;
   const counter = $('#liveCount');
@@ -1367,7 +1371,198 @@ on('#saveEdit', 'click', async () => {
   }
 });
 
+/* ---------------------------------------------------------------
+   Full database scan
+   One button reads every table's fingerprint (COUNT + checksums) and
+   reports any table that changed since the previous scan.
+   --------------------------------------------------------------- */
+function renderScanHint() {
+  const hint = $('#scanHint');
+  if (!hint) return;
+  let scanned = false;
+  try { scanned = localStorage.getItem('holooScanBaseline') === '1'; } catch { /* private mode */ }
+  hint.classList.toggle('hidden', scanned || Boolean(state.scan));
+}
+
+function markScanBaseline() {
+  try { localStorage.setItem('holooScanBaseline', '1'); } catch { /* private mode */ }
+  renderScanHint();
+}
+
+function renderScanPanel() {
+  const panel = $('#scanPanel');
+  if (!panel) return;
+  const scan = state.scan;
+  if (!scan) {
+    panel.classList.add('hidden');
+    panel.innerHTML = '';
+    return;
+  }
+  panel.classList.remove('hidden');
+
+  if (scan.status === 'running') {
+    const percent = Math.max(0, Math.min(100, Number(scan.progress) || 0));
+    panel.className = 'scan-panel running';
+    panel.innerHTML = `
+      <div class="scan-head">
+        <div class="scan-title"><span class="scan-spinner"></span>
+          <div><b>در حال پویش همهٔ جدول‌ها…</b>
+          <span>${esc(scan.current || 'در حال خواندن فهرست جدول‌ها')}</span></div>
+        </div>
+        <div class="scan-count">${fa(scan.done)} از ${fa(scan.total)} جدول</div>
+      </div>
+      <div class="scan-progress"><span style="width:${percent}%"></span></div>
+      <div class="scan-foot">هر جدول فقط یک بار خوانده می‌شود؛ هیچ داده‌ای تغییر نمی‌کند.</div>`;
+    return;
+  }
+
+  if (scan.status === 'error') {
+    panel.className = 'scan-panel error';
+    panel.innerHTML = `
+      <div class="scan-head"><div class="scan-title"><b>پویش انجام نشد</b>
+        <span>${esc(scan.message || 'خطای نامشخص')}</span></div>
+        <button type="button" class="btn ghost" id="scanRetry">تلاش دوباره</button></div>`;
+    on('#scanRetry', 'click', startScan);
+    return;
+  }
+
+  const tables = scan.changedTables || [];
+  panel.className = 'scan-panel done';
+  const rows = tables.length
+    ? tables.slice(0, 30).map((item) => {
+      const badges = [
+        item.newRecords ? `<span class="scan-badge new">${fa(item.newRecords)} رکورد تازه</span>` : '',
+        item.changedColumns && item.changedColumns.length
+          ? `<span class="scan-badge">${fa(item.changedColumns.length)} ستون تغییرکرده</span>` : '',
+        item.delta ? `<span class="scan-badge">${item.delta > 0 ? '+' : ''}${fa(item.delta)} رکورد</span>` : '',
+        item.precise ? '<span class="scan-badge ok">جزئیات دقیق</span>' : '',
+      ].filter(Boolean).join('');
+      return `<button type="button" class="scan-item" data-scan-schema="${esc(item.schema)}" data-scan-table="${esc(item.table)}">
+          <span class="scan-item-name">${esc(item.schema)}.${esc(item.table)}</span>
+          <span class="scan-item-meta">${badges || 'تغییر کرده'}</span>
+        </button>`;
+    }).join('')
+    : `<div class="scan-empty">هیچ جدولی نسبت به پویش قبلی تغییر نکرده است.</div>`;
+
+  const subtitle = tables.length
+    ? `${fa(scan.done)} جدول بررسی شد · ${fa(scan.newRecords || 0)} رکورد تازه`
+      + (scan.fieldChanges ? ` · ${fa(scan.fieldChanges)} تغییر فیلد` : '')
+      + (scan.finishedAt ? ` · ${esc(formatWhen(scan.finishedAt))}` : '')
+    : esc(scan.message || 'تغییری نسبت به پویش قبلی پیدا نشد.');
+
+  panel.innerHTML = `
+    <div class="scan-head">
+      <div class="scan-title"><b>${tables.length ? `✔ ${fa(tables.length)} جدول تغییر کرده` : '✔ پویش کامل شد'}</b>
+        <span>${subtitle}</span></div>
+      <div class="head-actions">
+        <button type="button" class="btn ghost" id="scanAgain">پویش دوباره</button>
+        <button type="button" class="icon-btn" id="scanClose" title="بستن">×</button>
+      </div>
+    </div>
+    <div class="scan-list">${rows}</div>
+    ${(scan.errors && scan.errors.length)
+      ? `<div class="scan-foot">${fa(scan.errors.length)} جدول خوانده نشد: ${esc(scan.errors[0])}</div>` : ''}`;
+
+  if (scan.errors && scan.errors.length === 0 && !scan.changedTables.length) markScanBaseline();
+  on('#scanAgain', 'click', startScan);
+  on('#scanClose', 'click', () => { state.scan = null; renderScanPanel(); });
+  panel.querySelectorAll('.scan-item').forEach((button) => {
+    button.onclick = () => selectTable(button.dataset.scanSchema, button.dataset.scanTable);
+  });
+}
+
+function stopScanPolling() {
+  if (state.scanTimer) {
+    clearInterval(state.scanTimer);
+    state.scanTimer = null;
+  }
+}
+
+function watchScan() {
+  stopScanPolling();
+  state.scanTimer = setInterval(async () => {
+    try {
+      const data = await api('/api/scan/status');
+      state.scan = data;
+      renderScanPanel();
+      if (data.status !== 'running') {
+        stopScanPolling();
+        const button = $('#scanBtn');
+        if (button) {
+          button.disabled = false;
+          button.textContent = '🔍 پویش کامل جدول‌ها';
+        }
+        if (data.status === 'done') {
+          markScanBaseline();
+          await loadChanges();
+          const count = (data.changedTables || []).length;
+          if (count) {
+            const first = data.changedTables[0];
+            noteDetection({
+              schema: first.schema, table: first.table, field: 'پویش کامل جدول‌ها',
+              keyDisplay: '',
+              detail: `${fa(count)} جدول تغییر کرده`
+                + (data.newRecords ? ` · ${fa(data.newRecords)} رکورد تازه` : ''),
+            });
+            toast(`پویش کامل: ${fa(count)} جدول تغییر کرده${data.newRecords ? ` · ${fa(data.newRecords)} رکورد تازه` : ''}`);
+          } else {
+            toast('پویش کامل تمام شد؛ تغییری نسبت به قبل پیدا نشد.');
+          }
+        }
+      }
+    } catch (error) {
+      stopScanPolling();
+      const button = $('#scanBtn');
+      if (button) {
+        button.disabled = false;
+        button.textContent = '🔍 پویش کامل جدول‌ها';
+      }
+      toast(error.message, true);
+    }
+  }, 1200);
+}
+
+async function startScan() {
+  if (!state.connected || !state.database) {
+    toast('برای پویش، اول وصل شوید و یک دیتابیس انتخاب کنید.', true);
+    return;
+  }
+  const button = $('#scanBtn');
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'در حال پویش…';
+  }
+  state.scan = { status: 'running', done: 0, total: 0, current: '', progress: 0, changedTables: [] };
+  renderScanPanel();
+  try {
+    const data = await api('/api/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ database: state.database }),
+    });
+    state.scan = data;
+    renderScanPanel();
+    watchScan();
+  } catch (error) {
+    if (button) {
+      button.disabled = false;
+      button.textContent = '🔍 پویش کامل جدول‌ها';
+    }
+    state.scan = { status: 'error', message: error.message, changedTables: [] };
+    renderScanPanel();
+    toast(error.message, true);
+  }
+}
+
+on('#scanBtn', 'click', startScan);
+on('#clearActivity', 'click', () => {
+  state.scan = null;
+  renderScanPanel();
+  renderScanHint();
+});
+
 checkPageVersion();
+renderScanHint();
 renderLiveBar();
 startLiveTicker();
 restoreSession();
