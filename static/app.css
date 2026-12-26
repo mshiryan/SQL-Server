@@ -228,6 +228,17 @@ footer span{padding:0 7px;color:#c5cbd4}
 .watch-foot .remember-line{flex-direction:row;align-items:center}
 .watch-note{margin:0 15px 13px;padding:8px 12px;border-radius:9px;background:#f5f8ff;border:1px dashed #dbe3f5;font-size:10px;color:#5c6a82;line-height:1.8}
 
+/* sidebar: changed tables only */
+.side-filter{display:flex;align-items:center;gap:6px;margin:8px 0 6px}
+.side-filter .view-switch{flex:1;justify-content:center}
+.side-filter .view-switch button{flex:1;font-size:10px}
+.icon-btn.danger{color:#b4433f;border-color:#f0d9d8;background:#fdf4f4}
+.icon-btn.danger:hover{background:#fbe9e8}
+.changed-dot{width:7px;height:7px;border-radius:50%;background:#29a86b;box-shadow:0 0 0 3px #29a86b1f;flex:none}
+.table-item .row-num{font-variant-numeric:tabular-nums}
+.placeholder-actions{margin-top:9px}
+.placeholder-actions .btn{font-size:10px;padding:6px 11px}
+
 /* responsive */
 @media(max-width:1100px){.remember-box{grid-column:span 4}.form-grid{grid-template-columns:repeat(4,1fr)}.workspace{grid-template-columns:250px minmax(0,1fr)}}
 @media(max-width:760px){

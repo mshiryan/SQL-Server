@@ -375,6 +375,55 @@ class AppTests(unittest.TestCase):
         self.assertEqual(records[0]['fieldCount'], 2)
         self.assertEqual(records[0]['columnCount'], 3)
 
+    def test_detected_new_record_joins_the_changed_tables_list(self):
+        webapp._watches.clear()
+        webapp._activity.clear()
+        columns = self.watch_metadata()
+        old_rows = [('0201001', 'سرویس', 0)]
+        new_rows = old_rows + [('0201006', 'چی‌پس', 2000000)]
+        with patch.object(webapp, 'get_connection', return_value=FakeConnection([])), \
+                patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'read_key_set', side_effect=self.fake_read_key_set(old_rows)):
+            self.client.post('/api/watch', json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'ARTICLE'})
+        self.assertEqual(self.client.get('/api/changes').json['tables'], [])
+
+        with patch.object(webapp, 'get_connection', return_value=FakeConnection([])), \
+                patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'read_key_set', side_effect=self.fake_read_key_set(new_rows)), \
+                patch.object(webapp, 'describe_new_records', side_effect=self.fake_describe_records):
+            checked = self.client.get('/api/watch/check?database=HOLO001&schema=dbo&table=ARTICLE')
+            self.assertEqual(checked.json['newCount'], 1)
+            # A second poll must not duplicate or re-time the same entry.
+            self.client.get('/api/watch/check?database=HOLO001&schema=dbo&table=ARTICLE')
+
+        tables = self.client.get('/api/changes').json['tables']
+        self.assertEqual(len(tables), 1)
+        self.assertEqual(tables[0]['table'], 'ARTICLE')
+        self.assertEqual(tables[0]['fieldCount'], 1)
+        change = tables[0]['changes'][0]
+        self.assertEqual(change['field'], '(رکورد جدید)')
+        self.assertEqual(change['keyDisplay'], 'A_Code=0201006')
+        self.assertIn('چی‌پس', change['new'])
+        self.assertIsNone(change['old'])
+        webapp._watches.clear()
+        webapp._activity.clear()
+
+    def test_clearing_the_changed_list_keeps_watch_baseline_untouched(self):
+        webapp.record_activity({
+            'time': '2026-12-26T10:00:00+00:00', 'database': 'HOLO001',
+            'schema': 'dbo', 'table': 'ARTICLE', 'field': 'Sel_Price',
+            'key': "{'A_Code': '0201002'}", 'keyDisplay': 'A_Code=0201002',
+            'keyValue': {'A_Code': '0201002'}, 'old': 0, 'new': 5,
+            'description': 'اصلاح قیمت',
+        })
+        webapp._watches['HOLO001.dbo.ARTICLE'] = {'tokens': {'x'}, 'count': 1, 'time': 'x', 'pk': ['A_Code']}
+        self.assertEqual(len(self.client.get('/api/changes').json['tables']), 1)
+        response = self.client.post('/api/activity/clear')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.get('/api/changes').json['tables'], [])
+        self.assertIn('HOLO001.dbo.ARTICLE', webapp._watches)
+        webapp._watches.clear()
+
     def test_watch_can_be_stopped(self):
         webapp._watches['HOLO001.dbo.ARTICLE'] = {'tokens': set(), 'count': 0, 'time': 'x', 'pk': ['A_Code']}
         response = self.client.delete('/api/watch', json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'ARTICLE'})
