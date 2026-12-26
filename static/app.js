@@ -1,4 +1,37 @@
-const $ = (selector) => document.querySelector(selector);
+/* ---------- safe DOM access ----------
+ * A page served from an old cache (or an old templates/index.html next to a
+ * newer app.js) is missing some controls.  Reading `.classList` of a missing
+ * element used to break the whole screen, so every lookup falls back to a
+ * no-op stub and the missing selectors are counted for the version banner.
+ */
+const missingElements = new Set();
+const stubElement = () => {
+  const stub = {
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    style: {}, dataset: {}, elements: {},
+    setAttribute() {}, removeAttribute() {}, getAttribute: () => null,
+    addEventListener() {}, removeEventListener() {}, focus() {}, click() {},
+    append() {}, appendChild() {}, remove() {},
+    closest: () => stubElement(),
+    querySelector: () => stubElement(),
+    querySelectorAll: () => [],
+    textContent: '', innerHTML: '', value: '', checked: false, disabled: false,
+  };
+  return stub;
+};
+
+const $ = (selector) => {
+  const element = document.querySelector(selector);
+  if (element) return element;
+  missingElements.add(selector);
+  return stubElement();
+};
+const on = (selector, event, handler) => {
+  const element = document.querySelector(selector);
+  if (element) element.addEventListener(event, handler);
+  else missingElements.add(selector);
+  return element;
+};
 
 const state = {
   connected: false,
@@ -65,10 +98,64 @@ function toast(text, error = false) {
   toastTimer = setTimeout(() => element.classList.add('hidden'), 3800);
 }
 
+/* ---------- page/version handshake ---------- */
+
+const APP_VERSION = '4.1.0';
+
+function showVersionBanner(pageVersion, serverVersion) {
+  if (document.getElementById('versionWarning')) return;
+  const banner = document.createElement('div');
+  banner.id = 'versionWarning';
+  banner.className = 'version-warning';
+  const missing = [...missingElements].slice(0, 8).join(' · ');
+  banner.innerHTML = `
+    <div>
+      <b>نسخهٔ صفحهٔ بازشده با برنامه هم‌خوان نیست.</b>
+      <span>صفحه: <code>${esc(pageVersion || 'نامشخص')}</code> · برنامه: <code>${esc(serverVersion)}</code>${missingElements.size ? ` · ${fa(missingElements.size)} عنصر رابط در این صفحه پیدا نشد` : ''}</span>
+      <div class="version-hint">
+        فایل‌های پروژه روی این سیستم قدیمی‌تر از سرور است. اگر برنامه را از سورس اجرا می‌کنید، یک بار
+        <code>git pull</code> بزنید و برنامه را دوباره اجرا کنید؛ اگر نسخهٔ نصبی/EXE استفاده می‌کنید،
+        نسخهٔ جدید را نصب کنید. سپس <b>Ctrl+Shift+R</b> بزنید.
+        ${missing ? `<div class="version-missing">${esc(missing)}</div>` : ''}
+      </div>
+    </div>
+    <button type="button" class="btn subtle">بارگذاری دوباره</button>`;
+  document.body.prepend(banner);
+  const button = banner.querySelector('button');
+  if (button) {
+    button.onclick = () => {
+      sessionStorage.removeItem('holooVersionReload');
+      location.reload();
+    };
+  }
+}
+
+async function checkPageVersion() {
+  let data;
+  try {
+    data = await api('/api/version');
+  } catch {
+    return; // older server without the endpoint
+  }
+  const pageVersion = document.body.dataset.appVersion || '';
+  if (!data.version || pageVersion === data.version) {
+    sessionStorage.removeItem('holooVersionReload');
+    return;
+  }
+  // Try one automatic reload first (HTML may just be cached).  If the files on
+  // disk are really older, explain what to do instead of failing silently.
+  if (!sessionStorage.getItem('holooVersionReload')) {
+    sessionStorage.setItem('holooVersionReload', '1');
+    location.reload();
+    return;
+  }
+  showVersionBanner(pageVersion, data.version);
+}
+
 /* ---------- connection ---------- */
 
 const form = $('#connectForm');
-const field = (name) => form.elements[name];
+const field = (name) => form?.elements?.[name] || $('[name="' + name + '"]');
 
 function setConnectedBadge(connected, serverInfo = '') {
   const badge = $('#connectionBadge');
@@ -84,18 +171,18 @@ function setConnectedBadge(connected, serverInfo = '') {
     .forEach((input) => { input.disabled = false; });
 }
 
-$('#auth').onchange = () => {
+on('#auth', 'change', () => {
   const windows = $('#auth').value === 'windows';
   document.querySelectorAll('.sql-only').forEach((element) => {
     element.classList.toggle('hidden', windows);
   });
-};
+});
 
-field('remember').onchange = () => {
+on('#connectForm input[name=remember]', 'change', () => {
   state.remember = field('remember').checked;
   field('savePassword').disabled = !state.remember;
   field('savePassword').closest('.remember-line')?.classList.toggle('is-disabled', !state.remember);
-};
+});
 
 form.onsubmit = async (event) => {
   event.preventDefault();
@@ -149,7 +236,7 @@ async function afterConnect(preferredDatabase = '') {
   if (target) await loadTables(target);
 }
 
-$('#disconnectBtn').onclick = async () => {
+on('#disconnectBtn', 'click', async () => {
   if (!window.confirm('اتصال قطع و اطلاعات ذخیره‌شدهٔ اتصال حذف شود؟ تاریخچهٔ تغییرات برنامه پاک نمی‌شود.')) return;
   try {
     await api('/api/disconnect', { method: 'POST', body: JSON.stringify({ forget: true }) });
@@ -176,7 +263,7 @@ $('#disconnectBtn').onclick = async () => {
   field('remember').checked = true;
   field('savePassword').checked = true;
   toast('اطلاعات اتصال ذخیره‌شده حذف شد.');
-};
+});
 
 function fillForm(config, remembered, passwordSaved) {
   if (!config) return;
@@ -343,16 +430,16 @@ function setSideMode(mode) {
   renderTables();
 }
 
-$('#sideChangedBtn').onclick = () => setSideMode('changed');
-$('#sideAllBtn').onclick = () => setSideMode('all');
-$('#sideClearBtn').onclick = () => clearChangedList();
-$('#tableSearch').oninput = renderTables;
-$('#refreshDbs').onclick = () => state.connected && api('/api/databases')
+on('#sideChangedBtn', 'click', () => setSideMode('changed'));
+on('#sideAllBtn', 'click', () => setSideMode('all'));
+on('#sideClearBtn', 'click', () => clearChangedList($('#sideClearBtn')));
+on('#tableSearch', 'input', renderTables);
+on('#refreshDbs', 'click', () => state.connected && api('/api/databases')
   .then((data) => {
     state.databases = data.databases;
     renderDbs();
   })
-  .catch((error) => toast(error.message, true));
+  .catch((error) => toast(error.message, true)));
 
 /* ---------- views ---------- */
 
@@ -408,21 +495,21 @@ async function openRecords(schema, table, changedOnly = true) {
   await loadRows();
 }
 
-$('#backToChanges').onclick = () => {
+on('#backToChanges', 'click', () => {
   state.changesFilter = null;
   showChangesView();
   startWatchPolling();
   renderChanges();
-};
+});
 
-$('#showAllChanges').onclick = () => {
+on('#showAllChanges', 'click', () => {
   state.changesFilter = null;
   renderChanges();
-};
+});
 
-$('#latestModeBtn').onclick = () => setChangesMode('latest');
-$('#allModeBtn').onclick = () => setChangesMode('all');
-$('#newRecordsModeBtn').onclick = () => setChangesMode('new');
+on('#latestModeBtn', 'click', () => setChangesMode('latest'));
+on('#allModeBtn', 'click', () => setChangesMode('all'));
+on('#newRecordsModeBtn', 'click', () => setChangesMode('new'));
 
 function setChangesMode(mode) {
   state.changesMode = mode;
@@ -750,7 +837,7 @@ async function clearChangedList(button) {
   }
 }
 
-$('#clearActivity').onclick = () => clearChangedList($('#clearActivity'));
+on('#clearActivity', 'click', () => clearChangedList($('#clearActivity')));
 
 /* ---------- record grid ---------- */
 
@@ -836,27 +923,27 @@ function setChangedOnly(value) {
   loadRows();
 }
 
-$('#showAllBtn').onclick = () => setChangedOnly(false);
-$('#showChangesBtn').onclick = () => setChangedOnly(true);
-$('#prevPage').onclick = () => {
+on('#showAllBtn', 'click', () => setChangedOnly(false));
+on('#showChangesBtn', 'click', () => setChangedOnly(true));
+on('#prevPage', 'click', () => {
   if (state.page > 1) {
     state.page -= 1;
     loadRows();
   }
-};
-$('#nextPage').onclick = () => {
+});
+on('#nextPage', 'click', () => {
   if (state.page * state.pageSize < state.total) {
     state.page += 1;
     loadRows();
   }
-};
-$('#pageSize').onchange = () => {
+});
+on('#pageSize', 'change', () => {
   state.pageSize = Number($('#pageSize').value);
   state.page = 1;
   loadRows();
-};
+});
 
-$('#schemaBtn').onclick = async () => {
+on('#schemaBtn', 'click', async () => {
   const drawer = $('#columnDrawer');
   if (!drawer.classList.contains('hidden')) {
     drawer.classList.add('hidden');
@@ -869,7 +956,7 @@ $('#schemaBtn').onclick = async () => {
   } catch (error) {
     toast(error.message, true);
   }
-};
+});
 
 /* ---------- edit modal ---------- */
 
@@ -890,13 +977,13 @@ function closeModal() {
   $('#editModal').classList.add('hidden');
   state.editing = null;
 }
-$('#modalClose').onclick = closeModal;
-$('#cancelEdit').onclick = closeModal;
-$('#editModal').onclick = (event) => {
+on('#modalClose', 'click', closeModal);
+on('#cancelEdit', 'click', closeModal);
+on('#editModal', 'click', (event) => {
   if (event.target.id === 'editModal') closeModal();
-};
+});
 
-$('#saveEdit').onclick = async () => {
+on('#saveEdit', 'click', async () => {
   if (!state.editing) return;
   const description = $('#editDescription').value.trim();
   if (!description) {
@@ -950,6 +1037,7 @@ $('#saveEdit').onclick = async () => {
     button.disabled = false;
     button.textContent = 'ذخیره در دیتابیس';
   }
-};
+});
 
+checkPageVersion();
 restoreSession();
