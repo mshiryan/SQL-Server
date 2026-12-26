@@ -342,6 +342,128 @@ def get_table_metadata(conn, database: str, schema: str, table: str):
     return cols
 
 
+# ---------------------------------------------------------------------------
+# New-record watching
+#
+# SQL Server 2008 has no reliable "what changed since" query without enabling
+# Change Tracking on the customer database, which this tool must not do.  So we
+# keep a set of primary keys per table and compare it with the live table: any
+# key which appeared later is a record added by another program (Holoo, SSMS).
+# Only keys are read, nothing is ever written to SQL Server.
+# ---------------------------------------------------------------------------
+_watches: dict[str, dict[str, Any]] = {}
+WATCH_KEY_LIMIT = 300_000
+WATCH_RECORD_LIMIT = 20
+WATCH_FIELD_LIMIT = 30
+
+
+def watch_id(database: str, schema: str, table: str) -> str:
+    return f"{database}.{schema}.{table}"
+
+
+def key_token(values: list[Any]) -> str:
+    return json.dumps(values, ensure_ascii=False, default=str)
+
+
+def read_key_set(conn, database: str, schema: str, table: str):
+    """Return (tokens, primary key names, columns) for the whole table."""
+    cols = get_table_metadata(conn, database, schema, table)
+    pk = [c["name"] for c in cols if c["primaryKey"]]
+    if not pk:
+        raise ValueError("این جدول کلید اصلی ندارد؛ تشخیص رکورد تازه ممکن نیست.")
+    qtable = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    select = ", ".join(quote_identifier(name) for name in pk)
+    tokens: set[str] = set()
+    for row in conn.cursor().execute(f"SELECT {select} FROM {qtable}").fetchall():
+        tokens.add(key_token([json_value(row[index]) for index in range(len(pk))]))
+        if len(tokens) > WATCH_KEY_LIMIT:
+            raise ValueError(
+                f"این جدول بیش از {WATCH_KEY_LIMIT:,} رکورد دارد؛ پایش رکورد تازه برای آن سنگین است."
+            )
+    return tokens, pk, cols
+
+
+def describe_new_records(conn, database, schema, table, pk, cols, tokens):
+    """Read the rows whose primary keys appeared after the baseline."""
+    names = [c["name"] for c in cols]
+    qtable = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    select = ", ".join(quote_identifier(name) for name in names)
+    conditions, params = [], []
+    for token in tokens:
+        conditions.append("(" + " AND ".join(f"{quote_identifier(k)}=?" for k in pk) + ")")
+        params.extend(json.loads(token))
+    rows = conn.cursor().execute(
+        f"SELECT {select} FROM {qtable} WHERE " + " OR ".join(conditions), tuple(params)
+    ).fetchall()
+    records = []
+    for row in rows:
+        values = {name: json_value(value) for name, value in zip(names, row)}
+        fields = [
+            {"name": name, "value": values[name]}
+            for name in names
+            if values[name] is not None and str(values[name]).strip() != ""
+        ]
+        # Primary keys first, because they identify the new record.
+        fields.sort(key=lambda item: pk.index(item["name"]) if item["name"] in pk else len(pk))
+        key_value = {name: values[name] for name in pk}
+        records.append({
+            "key": key_value,
+            "keyDisplay": ", ".join(f"{name}={activity_text(key_value[name])}" for name in pk),
+            "fields": fields[:WATCH_FIELD_LIMIT],
+            "fieldCount": len(fields),
+            "columnCount": len(names),
+        })
+    records.sort(key=lambda item: str(item["keyDisplay"]))
+    return records
+
+
+def watch_state(watch_id_value: str) -> dict[str, Any] | None:
+    with _lock:
+        watch = _watches.get(watch_id_value)
+        if not watch:
+            return None
+        return {
+            "baseline": {
+                "count": watch["count"],
+                "time": watch["time"],
+                "primaryKey": list(watch["pk"]),
+            },
+        }
+
+
+def store_watch(database, schema, table, tokens, pk, cols) -> dict[str, Any]:
+    """Remember the given key set as the baseline and describe it."""
+    entry = {
+        "tokens": tokens,
+        "count": len(tokens),
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "pk": pk,
+    }
+    with _lock:
+        _watches[watch_id(database, schema, table)] = entry
+    return {
+        "watching": True,
+        "database": database,
+        "schema": schema,
+        "table": table,
+        "baseline": {
+            "count": entry["count"],
+            "time": entry["time"],
+            "primaryKey": pk,
+            "columnCount": len(cols),
+        },
+        "newCount": 0,
+        "removedCount": 0,
+        "records": [],
+        "currentCount": len(tokens),
+    }
+
+
+def start_watch(conn, database, schema, table) -> dict[str, Any]:
+    tokens, pk, cols = read_key_set(conn, database, schema, table)
+    return store_watch(database, schema, table, tokens, pk, cols)
+
+
 @app.after_request
 def prevent_stale_assets(response):
     """A local tool is updated often; never let the browser keep old JS/HTML."""
@@ -688,6 +810,83 @@ def changes():
         )
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
+
+
+@app.post("/api/watch")
+def create_watch():
+    """Remember the current primary keys of a table as the baseline."""
+    data = request.get_json(silent=True) or {}
+    try:
+        database = ensure_db_name(str(data.get("database", "")))
+        schema, table = str(data.get("schema", "dbo")), str(data.get("table", ""))
+        with get_connection(database) as conn:
+            payload = start_watch(conn, database, schema, table)
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(error=str(exc)), 503
+
+
+@app.get("/api/watch/check")
+def check_watch():
+    """List only the records that appeared after the baseline was taken."""
+    try:
+        database = ensure_db_name(request.args.get("database", ""))
+        schema = request.args.get("schema", "dbo")
+        table = request.args.get("table", "")
+        identifier = watch_id(database, schema, table)
+        with get_connection(database) as conn:
+            tokens, pk, cols = read_key_set(conn, database, schema, table)
+            watch = watch_state(identifier)
+            if watch is None:
+                payload = store_watch(database, schema, table, tokens, pk, cols)
+                payload["baselineCreated"] = True
+                payload["message"] = (
+                    "وضعیت پایه همین حالا ثبت شد؛ از این لحظه هر رکورد تازه‌ای که "
+                    "(حتی از نرم‌افزار هلو یا SSMS) اضافه شود اینجا نمایش داده می‌شود."
+                )
+                return jsonify(payload)
+            with _lock:
+                baseline_tokens = set(_watches[identifier]["tokens"])
+            new_tokens = tokens - baseline_tokens
+            removed_tokens = baseline_tokens - tokens
+            new_tokens_sorted = sorted(new_tokens)
+            records = describe_new_records(
+                conn, database, schema, table, pk, cols,
+                new_tokens_sorted[:WATCH_RECORD_LIMIT],
+            )
+        payload = watch or {}
+        payload.update(
+            watching=True,
+            database=database,
+            schema=schema,
+            table=table,
+            baselineCreated=False,
+            newCount=len(new_tokens),
+            removedCount=len(removed_tokens),
+            records=records,
+            recordLimit=WATCH_RECORD_LIMIT,
+            currentCount=len(tokens),
+        )
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(error=str(exc)), 503
+
+
+@app.delete("/api/watch")
+def stop_watch():
+    data = request.get_json(silent=True) or {}
+    try:
+        database = ensure_db_name(str(data.get("database", "")))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    identifier = watch_id(database, str(data.get("schema", "dbo")), str(data.get("table", "")))
+    with _lock:
+        removed = _watches.pop(identifier, None) is not None
+    return jsonify(stopped=removed)
 
 
 @app.post("/api/activity/clear")

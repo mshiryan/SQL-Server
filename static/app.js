@@ -20,6 +20,9 @@ const state = {
   changesFilter: null,
   changesMode: 'latest',
   remember: true,
+  watch: null,
+  watchAuto: true,
+  watchTimer: null,
 };
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -156,7 +159,10 @@ $('#disconnectBtn').onclick = async () => {
   state.databases = [];
   state.tables = [];
   state.database = '';
+  state.table = '';
   state.changes = [];
+  state.watch = null;
+  stopWatchPolling();
   setConnectedBadge(false);
   $('#dbList').innerHTML = '<div class="placeholder">برای شروع، ابتدا به سرور وصل شوید.</div>';
   $('#tablePane').classList.add('hidden');
@@ -310,6 +316,7 @@ function showChangesView() {
 }
 
 function showRecordsView() {
+  stopWatchPolling();
   $('#welcome').classList.add('hidden');
   $('#changesView').classList.add('hidden');
   $('#tableView').classList.remove('hidden');
@@ -328,7 +335,11 @@ async function selectTable(schema, table) {
   $('#columnDrawer').classList.add('hidden');
   renderTables();
   showChangesView();
-  renderChanges();
+  if (state.changesMode === 'new') {
+    await startWatch(schema, table);
+  } else {
+    renderChanges();
+  }
 }
 
 async function openRecords(schema, table, changedOnly = true) {
@@ -347,6 +358,7 @@ async function openRecords(schema, table, changedOnly = true) {
 $('#backToChanges').onclick = () => {
   state.changesFilter = null;
   showChangesView();
+  startWatchPolling();
   renderChanges();
 };
 
@@ -355,14 +367,74 @@ $('#showAllChanges').onclick = () => {
   renderChanges();
 };
 
-$('#latestModeBtn').onclick = () => {
-  state.changesMode = 'latest';
+$('#latestModeBtn').onclick = () => setChangesMode('latest');
+$('#allModeBtn').onclick = () => setChangesMode('all');
+$('#newRecordsModeBtn').onclick = () => setChangesMode('new');
+
+function setChangesMode(mode) {
+  state.changesMode = mode;
+  if (mode === 'new' && state.table) {
+    state.watch ? checkWatch() : startWatch(state.schema, state.table);
+  }
+  startWatchPolling();
   renderChanges();
-};
-$('#allModeBtn').onclick = () => {
-  state.changesMode = 'all';
+}
+
+/* ---------- new records added by other programs ---------- */
+
+function stopWatchPolling() {
+  if (state.watchTimer) {
+    clearInterval(state.watchTimer);
+    state.watchTimer = null;
+  }
+}
+
+function startWatchPolling() {
+  stopWatchPolling();
+  const polling = state.changesMode === 'new' && state.watchAuto && state.table && state.connected;
+  if (!polling) return;
+  state.watchTimer = setInterval(() => {
+    if (state.changesMode === 'new' && state.table) checkWatch(true);
+  }, 10000);
+}
+
+async function startWatch(schema, table) {
+  stopWatchPolling();
+  state.watch = { loading: true };
   renderChanges();
-};
+  try {
+    const data = await api('/api/watch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ database: state.database, schema, table }),
+    });
+    state.watch = data;
+  } catch (error) {
+    state.watch = { error: error.message };
+  }
+  renderChanges();
+  startWatchPolling();
+}
+
+async function checkWatch(silent = false) {
+  if (!state.table) return;
+  try {
+    const query = new URLSearchParams({ database: state.database, schema: state.schema, table: state.table });
+    const data = await api(`/api/watch/check?${query}`);
+    const before = state.watch?.newCount || 0;
+    state.watch = data;
+    renderChanges();
+    if (data.newCount > before) {
+      toast(`${fa(data.newCount)} رکورد تازه در ${state.schema}.${state.table} پیدا شد.`);
+    } else if (!silent && data.baselineCreated) {
+      toast('وضعیت پایه ثبت شد؛ از این پس رکوردهای تازه نمایش داده می‌شوند.');
+    }
+  } catch (error) {
+    if (!silent) toast(error.message, true);
+    state.watch = { ...(state.watch || {}), error: error.message };
+    renderChanges();
+  }
+}
 
 async function loadChanges() {
   try {
@@ -414,14 +486,97 @@ function latestChangeCard({ group, change }, othersCount) {
     </section>`;
 }
 
+function newRecordsPanel() {
+  if (!state.table) {
+    return `<div class="empty-row">یک جدول را از فهرست کنار صفحه انتخاب کنید تا رکوردهای تازهٔ همان جدول پایش شود.
+      <div class="empty-actions">رکوردهایی که در نرم‌افزار هلو یا SSMS (خارج از این برنامه) اضافه می‌شوند، اینجا و فقط همین‌ها نمایش داده می‌شوند.</div></div>`;
+  }
+  const watch = state.watch;
+  const head = (meta, actions = '') => `
+    <div class="change-group-head">
+      <div>
+        <h3>${esc(state.schema)}.${esc(state.table)} <span class="db-tag">${esc(state.database)}</span></h3>
+        <span class="change-group-meta">${meta}</span>
+      </div>
+      <div class="head-actions">${actions}</div>
+    </div>`;
+
+  if (!watch || watch.loading) {
+    return `<section class="change-group">${head('در حال آماده‌سازی پایش…')}
+      <div class="empty-row">لطفاً صبر کنید…</div></section>`;
+  }
+  if (watch.error) {
+    return `<section class="change-group">${head('پایش رکوردهای تازه', '<button type="button" class="btn subtle" id="watchRetry">تلاش دوباره</button>')}
+      <div class="error-text">${esc(watch.error)}</div></section>`;
+  }
+
+  const baseline = watch.baseline || {};
+  const records = watch.records || [];
+  const actions = `
+    <button type="button" class="btn subtle" id="watchCheck">بررسی فوری</button>
+    <button type="button" class="btn subtle" id="watchReset">به‌روزرسانی وضعیت پایه</button>`;
+  const meta = `وضعیت پایه: ${fa(baseline.count)} رکورد · از ${esc(baseline.time || '')} · بررسی خودکار هر ۱۰ ثانیه`;
+
+  const recordsHtml = records.length
+    ? records.map((record) => `
+      <div class="new-record">
+        <div class="new-record-head">
+          <b>${esc(record.keyDisplay)}</b>
+          <span>${fa(record.fieldCount)} فیلد مقداردار از ${fa(record.columnCount)} ستون</span>
+        </div>
+        <div class="new-record-fields">
+          ${record.fields.map((item) => `<div class="new-field"><span>${esc(item.name)}</span><b>${valueHtml(item.value)}</b></div>`).join('')}
+        </div>
+      </div>`).join('')
+    : `<div class="empty-row">هنوز رکورد تازه‌ای بعد از وضعیت پایه اضافه نشده است. اگر همین حالا در هلو یا SSMS رکوردی اضافه کنید، تا ۱۰ ثانیه بعد اینجا و فقط همین‌ها نمایش داده می‌شود.</div>`;
+
+  const summary = watch.newCount
+    ? `<div class="watch-summary">${fa(watch.newCount)} رکورد تازه${watch.removedCount ? ` · ${fa(watch.removedCount)} رکورد حذف‌شده` : ''}${watch.newCount > records.length ? ` · ${fa(records.length)} مورد اول نمایش داده شده` : ''}</div>`
+    : '';
+
+  return `<section class="change-group watch-panel">${head(meta, actions)}
+    ${summary}
+    <div class="watch-body">${recordsHtml}</div>
+    <div class="watch-foot">
+      <label class="remember-line"><span><input type="checkbox" id="watchAuto" ${state.watchAuto ? 'checked' : ''}> بررسی خودکار</span></label>
+      <span>هیچ داده‌ای در دیتابیس تغییر نمی‌کند؛ فقط کلیدهای جدول خوانده و مقایسه می‌شوند.</span>
+    </div>
+    ${watch.message ? `<div class="watch-note">${esc(watch.message)}</div>` : ''}
+  </section>`;
+}
+
+function bindNewRecordsActions() {
+  const retry = $('#watchRetry');
+  if (retry) retry.onclick = () => startWatch(state.schema, state.table);
+  const check = $('#watchCheck');
+  if (check) check.onclick = () => checkWatch();
+  const reset = $('#watchReset');
+  if (reset) reset.onclick = () => startWatch(state.schema, state.table);
+  const auto = $('#watchAuto');
+  if (auto) {
+    auto.onchange = () => {
+      state.watchAuto = auto.checked;
+      startWatchPolling();
+    };
+  }
+}
+
 function renderChanges(error = '') {
   const host = $('#changesGroups');
   const countLabel = $('#changesCount');
-  $('#latestModeBtn').classList.toggle('active', state.changesMode === 'latest');
-  $('#allModeBtn').classList.toggle('active', state.changesMode === 'all');
-  $('#latestModeBtn').setAttribute('aria-pressed', String(state.changesMode === 'latest'));
-  $('#allModeBtn').setAttribute('aria-pressed', String(state.changesMode === 'all'));
+  ['latest', 'new', 'all'].forEach((mode) => {
+    const button = $(`#${mode === 'new' ? 'newRecordsModeBtn' : mode === 'all' ? 'allModeBtn' : 'latestModeBtn'}`);
+    button.classList.toggle('active', state.changesMode === mode);
+    button.setAttribute('aria-pressed', String(state.changesMode === mode));
+  });
   $('#showAllChanges').classList.toggle('hidden', !state.changesFilter);
+
+  if (state.changesMode === 'new') {
+    countLabel.textContent = '';
+    host.innerHTML = newRecordsPanel();
+    bindNewRecordsActions();
+    return;
+  }
 
   if (error) {
     countLabel.textContent = '';

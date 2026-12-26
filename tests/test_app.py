@@ -298,6 +298,108 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn('رمز', response.json['error'])
 
+    def watch_metadata(self):
+        return [
+            {'name': 'A_Code', 'type': 'varchar', 'identity': False, 'computed': False, 'primaryKey': True},
+            {'name': 'A_Name', 'type': 'nvarchar', 'identity': False, 'computed': False, 'primaryKey': False},
+            {'name': 'Sel_Price', 'type': 'float', 'identity': False, 'computed': False, 'primaryKey': False},
+        ]
+
+    def test_watch_finds_only_records_added_after_the_baseline(self):
+        webapp._watches.clear()
+        columns = self.watch_metadata()
+        baseline_rows = [('0201001', 'سرویس', 0), ('0201002', 'پفک', 1500000)]
+        with patch.object(webapp, 'get_connection', return_value=FakeConnection([])), \
+                patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'read_key_set', side_effect=self.fake_read_key_set(baseline_rows)):
+            response = self.client.post('/api/watch', json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'ARTICLE'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['baseline']['count'], 2)
+        self.assertEqual(response.json['newCount'], 0)
+
+        new_rows = baseline_rows + [('0201006', 'چی‌پس', 2000000)]
+        with patch.object(webapp, 'get_connection', return_value=FakeConnection([])), \
+                patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'read_key_set', side_effect=self.fake_read_key_set(new_rows)), \
+                patch.object(webapp, 'describe_new_records', side_effect=self.fake_describe_records):
+            response = self.client.get('/api/watch/check?database=HOLO001&schema=dbo&table=ARTICLE')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['newCount'], 1)
+        self.assertEqual(len(response.json['records']), 1)
+        record = response.json['records'][0]
+        self.assertEqual(record['keyDisplay'], 'A_Code=0201006')
+        names = [field['name'] for field in record['fields']]
+        self.assertEqual(names[0], 'A_Code')
+        self.assertIn('A_Name', names)
+        self.assertIn('چی‌پس', [field['value'] for field in record['fields']])
+        webapp._watches.clear()
+
+    def test_watch_creates_a_baseline_when_none_exists(self):
+        webapp._watches.clear()
+        columns = self.watch_metadata()
+        rows = [('0201001', 'سرویس', 0)]
+        with patch.object(webapp, 'get_connection', return_value=FakeConnection([])), \
+                patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'read_key_set', side_effect=self.fake_read_key_set(rows)):
+            response = self.client.get('/api/watch/check?database=HOLO001&schema=dbo&table=ARTICLE')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json['baselineCreated'])
+        self.assertEqual(response.json['newCount'], 0)
+        self.assertEqual(response.json['records'], [])
+        webapp._watches.clear()
+
+    def test_watch_refuses_table_without_primary_key(self):
+        with patch.object(webapp, 'get_connection', return_value=FakeConnection([])), \
+                patch.object(webapp, 'get_table_metadata', return_value=[
+                    {'name': 'Title', 'type': 'nvarchar', 'primaryKey': False,
+                     'identity': False, 'computed': False}]):
+            response = self.client.post('/api/watch', json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'Notes'})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('کلید اصلی', response.json['error'])
+
+    def test_describe_new_records_builds_keyed_query_and_hides_empty_fields(self):
+        cursor = FakeCursor(many=[('0201006', 'چی‌پس', None)])
+        conn = FakeConnection([cursor])
+        columns = self.watch_metadata()
+        records = webapp.describe_new_records(
+            conn, 'HOLO001', 'dbo', 'ARTICLE', ['A_Code'], columns,
+            [webapp.key_token(['0201006'])],
+        )
+        sql, params = cursor.calls[0]
+        self.assertIn('[ARTICLE]', sql)
+        self.assertIn('WHERE ([A_Code]=?)', sql)
+        self.assertEqual(params, ('0201006',))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['keyDisplay'], 'A_Code=0201006')
+        self.assertEqual([f['name'] for f in records[0]['fields']], ['A_Code', 'A_Name'])
+        self.assertEqual(records[0]['fieldCount'], 2)
+        self.assertEqual(records[0]['columnCount'], 3)
+
+    def test_watch_can_be_stopped(self):
+        webapp._watches['HOLO001.dbo.ARTICLE'] = {'tokens': set(), 'count': 0, 'time': 'x', 'pk': ['A_Code']}
+        response = self.client.delete('/api/watch', json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'ARTICLE'})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json['stopped'])
+        self.assertEqual(webapp._watches, {})
+
+    def fake_read_key_set(self, rows):
+        def inner(conn, database, schema, table):
+            return {webapp.key_token([row[0]]) for row in rows}, ['A_Code'], self.watch_metadata()
+        return inner
+
+    def fake_describe_records(self, conn, database, schema, table, pk, cols, tokens):
+        return [{
+            'key': {'A_Code': '0201006'},
+            'keyDisplay': 'A_Code=0201006',
+            'fields': [
+                {'name': 'A_Code', 'value': '0201006'},
+                {'name': 'A_Name', 'value': 'چی‌پس'},
+                {'name': 'Sel_Price', 'value': 2000000},
+            ],
+            'fieldCount': 3,
+            'columnCount': 3,
+        }]
+
     def test_html_and_assets_are_not_cached(self):
         for path in ('/', '/static/app.js'):
             response = self.client.get(path)
