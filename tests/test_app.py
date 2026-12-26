@@ -163,5 +163,62 @@ class AppTests(unittest.TestCase):
         self.assertIn('text/markdown', response.content_type)
         self.assertIn('# گزارش تغییرات'.encode(), response.data)
 
+    def test_changes_groups_fields_under_each_changed_table(self):
+        webapp.record_activity({
+            'time': '2026-12-26T10:00:00+00:00', 'database': 'AppDB',
+            'schema': 'dbo', 'table': 'ARTICLE', 'field': 'Sel_Price',
+            'key': "{'A_Code': '0201002'}", 'keyDisplay': 'A_Code=0201002',
+            'keyValue': {'A_Code': '0201002'}, 'old': 100, 'new': 1500000,
+            'description': 'اصلاح قیمت',
+        })
+        webapp.record_activity({
+            'time': '2026-12-26T11:00:00+00:00', 'database': 'AppDB',
+            'schema': 'dbo', 'table': 'ARTICLE', 'field': 'A_Name',
+            'key': "{'A_Code': '0201002'}", 'keyDisplay': 'A_Code=0201002',
+            'keyValue': {'A_Code': '0201002'}, 'old': 'قدیم', 'new': 'پک',
+            'description': 'اصلاح نام',
+        })
+        webapp.record_activity({
+            'time': '2026-12-26T12:00:00+00:00', 'database': 'AppDB',
+            'schema': 'dbo', 'table': 'Factor', 'field': 'Amount',
+            'key': "{'id': 3}", 'keyDisplay': 'id=3',
+            'keyValue': {'id': 3}, 'old': 5, 'new': 9, 'description': 'اصلاح مبلغ',
+        })
+
+        response = self.client.get('/api/changes')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['tableCount'], 2)
+        self.assertEqual(response.json['count'], 3)
+        # Newest changed table comes first.
+        self.assertEqual(response.json['tables'][0]['table'], 'Factor')
+        article = next(t for t in response.json['tables'] if t['table'] == 'ARTICLE')
+        self.assertEqual(article['fieldCount'], 2)
+        self.assertEqual(article['recordCount'], 1)
+        self.assertEqual(article['lastChange'], '2026-12-26T11:00:00+00:00')
+        # Fields are listed under the table with the registered value.
+        by_field = {item['field']: item for item in article['changes']}
+        self.assertEqual(by_field['Sel_Price']['new'], 1500000)
+        self.assertEqual(by_field['A_Name']['new'], 'پک')
+        self.assertNotIn('keyValue', by_field['Sel_Price'])
+
+    def test_changes_empty_when_nothing_changed(self):
+        response = self.client.get('/api/changes')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['tables'], [])
+        self.assertEqual(response.json['count'], 0)
+
+    def test_report_groups_fields_under_each_table(self):
+        webapp.record_activity({
+            'time': '2026-12-26T10:00:00+00:00', 'database': 'AppDB',
+            'schema': 'dbo', 'table': 'ARTICLE', 'field': 'Sel_Price',
+            'key': "{'A_Code': '0201002'}", 'keyDisplay': 'A_Code=0201002',
+            'keyValue': {'A_Code': '0201002'}, 'old': 100, 'new': 1500000,
+            'description': 'اصلاح قیمت',
+        })
+        report = self.client.get('/api/report.md').get_data(as_text=True)
+        self.assertIn('## dbo.ARTICLE (AppDB)', report)
+        self.assertIn('Sel_Price', report)
+        self.assertIn('1500000', report)
+
 
 if __name__ == '__main__': unittest.main()
