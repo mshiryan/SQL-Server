@@ -171,10 +171,8 @@ const field = (name) => form?.elements?.[name] || $('[name="' + name + '"]');
 
 function setConnectedBadge(connected, serverInfo = '') {
   const badge = $('#connectionBadge');
-  if (badge) {
-    badge.className = `pill ${connected ? 'on' : 'off'}`;
-    badge.textContent = connected ? '● متصل' : '● قطع';
-  }
+  badge.className = `badge ${connected ? 'on' : 'off'}`;
+  badge.textContent = connected ? '● متصل' : '● قطع';
   const info = $('#serverInfo');
   if (serverInfo) {
     info.textContent = serverInfo;
@@ -234,6 +232,19 @@ form.onsubmit = async (event) => {
   }
 };
 
+function setConnectCollapsed(collapsed) {
+  const panel = $('#connectPanel');
+  if (!panel) return;
+  panel.classList.toggle('collapsed', collapsed);
+  const button = $('#connectToggle');
+  if (button) button.textContent = collapsed ? 'تغییر اتصال' : 'بستن فرم';
+}
+
+on('#connectToggle', 'click', () => {
+  const panel = $('#connectPanel');
+  if (panel) setConnectCollapsed(!panel.classList.contains('collapsed'));
+});
+
 function applyConnection(databases, serverName, version) {
   state.connected = true;
   state.databases = databases;
@@ -241,8 +252,7 @@ function applyConnection(databases, serverName, version) {
   renderDbs();
   startLiveTicker();
   renderLiveBar();
-  setConnectPanelCollapsed(true);
-  renderConnectionSummary();
+  setConnectCollapsed(true);
 }
 
 async function afterConnect(preferredDatabase = '') {
@@ -290,8 +300,6 @@ on('#disconnectBtn', 'click', async () => {
   $('#changesGroups').innerHTML = '';
   $('#changesCount').textContent = '';
   showWelcome();
-  setConnectPanelCollapsed(false);
-  renderConnectionSummary();
   form.reset();
   field('legacy2008').checked = true;
   field('remember').checked = true;
@@ -521,21 +529,21 @@ function renderTrackStatus() {
   if (!host) return;
   const track = state.trackState;
   if (!track || !state.connected) {
-    host.className = 'side-note off';
+    host.className = 'watch-status off';
     host.textContent = 'پایش تغییر این جدول: غیرفعال';
     return;
   }
   if (track.loading) {
-    host.className = 'side-note';
+    host.className = 'watch-status';
     host.textContent = 'پایش تغییر: در حال آماده‌سازی…';
     return;
   }
   if (!track.ok) {
-    host.className = 'side-note error';
-    host.textContent = `پایش ممکن نیست: ${track.error || ''}`;
+    host.className = 'watch-status off';
+    host.textContent = `پایش تغییر این جدول ممکن نیست: ${track.error || ''}`;
     return;
   }
-  host.className = 'side-note on';
+  host.className = 'watch-status on';
   host.textContent = track.lastChangeAt
     ? `پایش تغییر ${track.schema}.${track.table} فعال · آخرین تغییر ${formatWhen(track.lastChangeAt)}`
     : `پایش تغییر ${track.schema}.${track.table} فعال (${fa(track.rowCount)} رکورد) · هر ۱۲ ثانیه بررسی می‌شود`;
@@ -595,40 +603,15 @@ function renderWatchStatus() {
   const host = $('#watchStatus');
   if (!host) return;
   if (!state.connected || !state.database) {
-    host.className = 'side-note off';
+    host.className = 'watch-status off';
     host.textContent = 'پایش خودکار: غیرفعال';
     return;
   }
-  host.className = 'side-note on';
+  host.className = 'watch-status on';
   host.textContent = state.lastPollAt
     ? `پایش خودکار فعال · آخرین بررسی ${formatWhen(state.lastPollAt)}`
     : 'پایش خودکار فعال · در حال بررسی…';
 }
-
-/* ---------- connection panel state ---------- */
-function setConnectPanelCollapsed(collapsed) {
-  const panel = $('#connectPanel');
-  if (!panel) return;
-  panel.classList.toggle('collapsed', collapsed);
-  const button = $('#connectToggle');
-  if (button) button.textContent = collapsed ? 'تغییر اتصال' : 'بستن';
-}
-
-function renderConnectionSummary() {
-  const chip = $('#connectionSummary');
-  if (!chip) return;
-  if (!state.connected) {
-    chip.classList.add('hidden');
-    return;
-  }
-  chip.textContent = `متصل · ${state.database || 'بدون دیتابیس'}`;
-  chip.classList.remove('hidden');
-}
-
-on('#connectToggle', 'click', () => {
-  const panel = $('#connectPanel');
-  setConnectPanelCollapsed(!panel.classList.contains('collapsed'));
-});
 
 /* ---------- databases & tables ---------- */
 
@@ -654,7 +637,6 @@ async function loadTables(database) {
     state.tables = data.tables;
     renderTables();
     state.lastPollAt = '';
-    renderConnectionSummary();
     startDatabasePolling();
     pollDatabaseChanges(true);
     restoreLastTable(database);
@@ -1372,20 +1354,20 @@ on('#saveEdit', 'click', async () => {
 });
 
 /* ---------------------------------------------------------------
-   Full database scan
-   One button reads every table's fingerprint (COUNT + checksums) and
-   reports any table that changed since the previous scan.
+   پویش کامل همهٔ جدول‌ها
+   یک دکمه، همهٔ جدول‌های دیتابیس: هر جدول یک بار خوانده می‌شود و
+   اگر نسبت به پویش قبلی تغییر کرده باشد، همین‌جا نشان داده می‌شود.
    --------------------------------------------------------------- */
 function renderScanHint() {
   const hint = $('#scanHint');
   if (!hint) return;
   let scanned = false;
-  try { scanned = localStorage.getItem('holooScanBaseline') === '1'; } catch { /* private mode */ }
+  try { scanned = localStorage.getItem('holooScanBaseline') === '1'; } catch { /* حالت خصوصی */ }
   hint.classList.toggle('hidden', scanned || Boolean(state.scan));
 }
 
 function markScanBaseline() {
-  try { localStorage.setItem('holooScanBaseline', '1'); } catch { /* private mode */ }
+  try { localStorage.setItem('holooScanBaseline', '1'); } catch { /* حالت خصوصی */ }
   renderScanHint();
 }
 
@@ -1394,7 +1376,7 @@ function renderScanPanel() {
   if (!panel) return;
   const scan = state.scan;
   if (!scan) {
-    panel.classList.add('hidden');
+    panel.className = 'scan-panel hidden';
     panel.innerHTML = '';
     return;
   }
@@ -1419,16 +1401,21 @@ function renderScanPanel() {
   if (scan.status === 'error') {
     panel.className = 'scan-panel error';
     panel.innerHTML = `
-      <div class="scan-head"><div class="scan-title"><b>پویش انجام نشد</b>
-        <span>${esc(scan.message || 'خطای نامشخص')}</span></div>
-        <button type="button" class="btn ghost" id="scanRetry">تلاش دوباره</button></div>`;
+      <div class="scan-head"><div class="scan-title"><div><b>پویش انجام نشد</b>
+        <span>${esc(scan.message || 'خطای نامشخص')}</span></div></div>
+        <button type="button" class="btn subtle" id="scanRetry">تلاش دوباره</button></div>`;
     on('#scanRetry', 'click', startScan);
     return;
   }
 
   const tables = scan.changedTables || [];
-  panel.className = 'scan-panel done';
-  const rows = tables.length
+  const subtitle = tables.length
+    ? `${fa(scan.done)} جدول بررسی شد · ${fa(scan.newRecords || 0)} رکورد تازه`
+      + (scan.fieldChanges ? ` · ${fa(scan.fieldChanges)} تغییر فیلد` : '')
+      + (scan.finishedAt ? ` · ${esc(formatWhen(scan.finishedAt))}` : '')
+    : esc(scan.message || 'تغییری نسبت به پویش قبلی پیدا نشد.');
+
+  const items = tables.length
     ? tables.slice(0, 30).map((item) => {
       const badges = [
         item.newRecords ? `<span class="scan-badge new">${fa(item.newRecords)} رکورد تازه</span>` : '',
@@ -1442,30 +1429,25 @@ function renderScanPanel() {
           <span class="scan-item-meta">${badges || 'تغییر کرده'}</span>
         </button>`;
     }).join('')
-    : `<div class="scan-empty">هیچ جدولی نسبت به پویش قبلی تغییر نکرده است.</div>`;
+    : '<div class="scan-empty">هیچ جدولی نسبت به پویش قبلی تغییر نکرده است.</div>';
 
-  const subtitle = tables.length
-    ? `${fa(scan.done)} جدول بررسی شد · ${fa(scan.newRecords || 0)} رکورد تازه`
-      + (scan.fieldChanges ? ` · ${fa(scan.fieldChanges)} تغییر فیلد` : '')
-      + (scan.finishedAt ? ` · ${esc(formatWhen(scan.finishedAt))}` : '')
-    : esc(scan.message || 'تغییری نسبت به پویش قبلی پیدا نشد.');
-
+  panel.className = 'scan-panel done';
   panel.innerHTML = `
     <div class="scan-head">
-      <div class="scan-title"><b>${tables.length ? `✔ ${fa(tables.length)} جدول تغییر کرده` : '✔ پویش کامل شد'}</b>
-        <span>${subtitle}</span></div>
+      <div class="scan-title"><div><b>${tables.length ? `✔ ${fa(tables.length)} جدول تغییر کرده` : '✔ پویش کامل شد'}</b>
+        <span>${subtitle}</span></div></div>
       <div class="head-actions">
-        <button type="button" class="btn ghost" id="scanAgain">پویش دوباره</button>
+        <button type="button" class="btn subtle" id="scanAgain">پویش دوباره</button>
         <button type="button" class="icon-btn" id="scanClose" title="بستن">×</button>
       </div>
     </div>
-    <div class="scan-list">${rows}</div>
+    <div class="scan-list">${items}</div>
     ${(scan.errors && scan.errors.length)
       ? `<div class="scan-foot">${fa(scan.errors.length)} جدول خوانده نشد: ${esc(scan.errors[0])}</div>` : ''}`;
 
-  if (scan.errors && scan.errors.length === 0 && !scan.changedTables.length) markScanBaseline();
+  if (!tables.length && (!scan.errors || !scan.errors.length)) markScanBaseline();
   on('#scanAgain', 'click', startScan);
-  on('#scanClose', 'click', () => { state.scan = null; renderScanPanel(); });
+  on('#scanClose', 'click', () => { state.scan = null; renderScanPanel(); renderScanHint(); });
   panel.querySelectorAll('.scan-item').forEach((button) => {
     button.onclick = () => selectTable(button.dataset.scanSchema, button.dataset.scanTable);
   });
@@ -1478,6 +1460,14 @@ function stopScanPolling() {
   }
 }
 
+function resetScanButton() {
+  const button = $('#scanBtn');
+  if (button) {
+    button.disabled = false;
+    button.textContent = '🔍 پویش کامل جدول‌ها';
+  }
+}
+
 function watchScan() {
   stopScanPolling();
   state.scanTimer = setInterval(async () => {
@@ -1485,38 +1475,28 @@ function watchScan() {
       const data = await api('/api/scan/status');
       state.scan = data;
       renderScanPanel();
-      if (data.status !== 'running') {
-        stopScanPolling();
-        const button = $('#scanBtn');
-        if (button) {
-          button.disabled = false;
-          button.textContent = '🔍 پویش کامل جدول‌ها';
-        }
-        if (data.status === 'done') {
-          markScanBaseline();
-          await loadChanges();
-          const count = (data.changedTables || []).length;
-          if (count) {
-            const first = data.changedTables[0];
-            noteDetection({
-              schema: first.schema, table: first.table, field: 'پویش کامل جدول‌ها',
-              keyDisplay: '',
-              detail: `${fa(count)} جدول تغییر کرده`
-                + (data.newRecords ? ` · ${fa(data.newRecords)} رکورد تازه` : ''),
-            });
-            toast(`پویش کامل: ${fa(count)} جدول تغییر کرده${data.newRecords ? ` · ${fa(data.newRecords)} رکورد تازه` : ''}`);
-          } else {
-            toast('پویش کامل تمام شد؛ تغییری نسبت به قبل پیدا نشد.');
-          }
+      if (data.status === 'running') return;
+      stopScanPolling();
+      resetScanButton();
+      if (data.status === 'done') {
+        markScanBaseline();
+        await loadChanges();
+        const count = (data.changedTables || []).length;
+        if (count) {
+          const first = data.changedTables[0];
+          noteDetection({
+            schema: first.schema, table: first.table, field: 'پویش کامل جدول‌ها', keyDisplay: '',
+            detail: `${fa(count)} جدول تغییر کرده`
+              + (data.newRecords ? ` · ${fa(data.newRecords)} رکورد تازه` : ''),
+          });
+          toast(`پویش کامل: ${fa(count)} جدول تغییر کرده${data.newRecords ? ` · ${fa(data.newRecords)} رکورد تازه` : ''}`);
+        } else {
+          toast('پویش کامل تمام شد؛ تغییری نسبت به قبل پیدا نشد.');
         }
       }
     } catch (error) {
       stopScanPolling();
-      const button = $('#scanBtn');
-      if (button) {
-        button.disabled = false;
-        button.textContent = '🔍 پویش کامل جدول‌ها';
-      }
+      resetScanButton();
       toast(error.message, true);
     }
   }, 1200);
@@ -1544,10 +1524,7 @@ async function startScan() {
     renderScanPanel();
     watchScan();
   } catch (error) {
-    if (button) {
-      button.disabled = false;
-      button.textContent = '🔍 پویش کامل جدول‌ها';
-    }
+    resetScanButton();
     state.scan = { status: 'error', message: error.message, changedTables: [] };
     renderScanPanel();
     toast(error.message, true);
@@ -1555,11 +1532,6 @@ async function startScan() {
 }
 
 on('#scanBtn', 'click', startScan);
-on('#clearActivity', 'click', () => {
-  state.scan = null;
-  renderScanPanel();
-  renderScanHint();
-});
 
 checkPageVersion();
 renderScanHint();
