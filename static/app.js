@@ -14,10 +14,15 @@ const state = {
   primaryKey: [],
   rows: [],
   editing: null,
-  changedOnly: false,
+  changedOnly: true,
   changedColumns: [],
   changes: [],
   changesFilter: null,
+  changesMode: 'latest',
+  remember: true,
+  watch: null,
+  watchAuto: true,
+  watchTimer: null,
 };
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -26,9 +31,14 @@ const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
 const valueHtml = (value) => value === null || value === undefined
   ? '<span class="null-value">NULL</span>'
   : esc(value);
+const fa = (value) => Number(value || 0).toLocaleString('fa-IR');
 
 const api = async (url, options = {}) => {
-  const response = await fetch(url, options);
+  const response = await fetch(url, {
+    ...options,
+    cache: 'no-store',
+    headers: { 'Cache-Control': 'no-cache', ...(options.headers || {}) },
+  });
   let data;
   try {
     data = await response.json();
@@ -54,20 +64,49 @@ function toast(text, error = false) {
   toastTimer = setTimeout(() => element.classList.add('hidden'), 3800);
 }
 
+/* ---------- connection ---------- */
+
+const form = $('#connectForm');
+const field = (name) => form.elements[name];
+
+function setConnectedBadge(connected, serverInfo = '') {
+  const badge = $('#connectionBadge');
+  badge.className = `badge ${connected ? 'on' : 'off'}`;
+  badge.textContent = connected ? '● متصل' : '● قطع';
+  const info = $('#serverInfo');
+  if (serverInfo) {
+    info.textContent = serverInfo;
+    info.classList.remove('hidden');
+  }
+  $('#disconnectBtn').classList.toggle('hidden', !connected);
+  document.querySelectorAll('#connectForm input:not([type=checkbox]), #connectForm select')
+    .forEach((input) => { input.disabled = false; });
+}
+
 $('#auth').onchange = () => {
+  const windows = $('#auth').value === 'windows';
   document.querySelectorAll('.sql-only').forEach((element) => {
-    element.classList.toggle('hidden', $('#auth').value === 'windows');
+    element.classList.toggle('hidden', windows);
   });
 };
 
-$('#connectForm').onsubmit = async (event) => {
+field('remember').onchange = () => {
+  state.remember = field('remember').checked;
+  field('savePassword').disabled = !state.remember;
+  field('savePassword').closest('.remember-line')?.classList.toggle('is-disabled', !state.remember);
+};
+
+form.onsubmit = async (event) => {
   event.preventDefault();
   const button = $('#connectBtn');
   button.disabled = true;
   button.textContent = 'در حال بررسی…';
   $('#connectMessage').classList.add('hidden');
   try {
-    const body = Object.fromEntries(new FormData(event.currentTarget));
+    const body = Object.fromEntries(new FormData(form));
+    body.remember = field('remember').checked;
+    body.savePassword = field('savePassword').checked;
+    body.legacy2008 = field('legacy2008').checked;
     if (body.instance && body.port) {
       throw new Error('پورت و Instance را هم‌زمان وارد نکنید؛ یکی را خالی بگذارید.');
     }
@@ -76,27 +115,128 @@ $('#connectForm').onsubmit = async (event) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    state.connected = true;
-    state.databases = data.databases;
-    $('#connectionBadge').className = 'badge on';
-    $('#connectionBadge').textContent = '● متصل';
-    $('#serverInfo').textContent = `${data.serverName}  ·  SQL Server ${data.version}`;
-    $('#serverInfo').classList.remove('hidden');
-    renderDbs();
-    msg($('#connectMessage'), `اتصال موفق بود؛ ${data.databases.length} دیتابیس در دسترس است.`);
+    state.remember = body.remember;
+    applyConnection(data.databases, data.serverName, data.version);
+    msg($('#connectMessage'), body.remember
+      ? `اتصال موفق بود؛ ${fa(data.databases.length)} دیتابیس در دسترس است. اطلاعات اتصال ذخیره شد.`
+      : `اتصال موفق بود؛ ${fa(data.databases.length)} دیتابیس در دسترس است.`);
     toast('اتصال با موفقیت برقرار شد.');
-    showChangesView();
-    await loadChanges();
+    await afterConnect(data.remember ? (data.lastDatabase || '') : '');
   } catch (error) {
     state.connected = false;
-    $('#connectionBadge').className = 'badge off';
-    $('#connectionBadge').textContent = '● قطع';
+    setConnectedBadge(false);
     msg($('#connectMessage'), error.message, true);
   } finally {
     button.disabled = false;
     button.innerHTML = 'تست اتصال <span>←</span>';
   }
 };
+
+function applyConnection(databases, serverName, version) {
+  state.connected = true;
+  state.databases = databases;
+  setConnectedBadge(true, `${serverName}  ·  SQL Server ${version}`);
+  renderDbs();
+}
+
+async function afterConnect(preferredDatabase = '') {
+  showChangesView();
+  await loadChanges();
+  const target = state.databases.includes(preferredDatabase)
+    ? preferredDatabase
+    : state.databases[0];
+  if (target) await loadTables(target);
+}
+
+$('#disconnectBtn').onclick = async () => {
+  if (!window.confirm('اتصال قطع و اطلاعات ذخیره‌شدهٔ اتصال حذف شود؟ تاریخچهٔ تغییرات برنامه پاک نمی‌شود.')) return;
+  try {
+    await api('/api/disconnect', { method: 'POST', body: JSON.stringify({ forget: true }) });
+  } catch (error) {
+    toast(error.message, true);
+  }
+  state.connected = false;
+  state.databases = [];
+  state.tables = [];
+  state.database = '';
+  state.table = '';
+  state.changes = [];
+  state.watch = null;
+  stopWatchPolling();
+  setConnectedBadge(false);
+  $('#dbList').innerHTML = '<div class="placeholder">برای شروع، ابتدا به سرور وصل شوید.</div>';
+  $('#tablePane').classList.add('hidden');
+  $('#serverInfo').classList.add('hidden');
+  $('#changesGroups').innerHTML = '';
+  $('#changesCount').textContent = '';
+  showWelcome();
+  form.reset();
+  field('legacy2008').checked = true;
+  field('remember').checked = true;
+  field('savePassword').checked = true;
+  toast('اطلاعات اتصال ذخیره‌شده حذف شد.');
+};
+
+function fillForm(config, remembered, passwordSaved) {
+  if (!config) return;
+  field('server').value = config.server || 'localhost';
+  field('instance').value = config.instance || '';
+  field('port').value = config.port || '';
+  field('auth').value = config.auth || 'sql';
+  $('#auth').dispatchEvent(new Event('change'));
+  field('driver').value = config.driver || 'ODBC Driver 17 for SQL Server';
+  field('username').value = config.username || '';
+  field('legacy2008').checked = Boolean(config.legacy2008);
+  field('remember').checked = Boolean(remembered);
+  field('savePassword').checked = Boolean(passwordSaved);
+  field('password').placeholder = config.hasPassword
+    ? 'رمز ذخیره شده است (برای تغییر، مقدار جدید بگذارید)'
+    : 'رمز SQL Server';
+}
+
+function applySession(data) {
+  setConnectedBadge(true, `${data.serverName}  ·  SQL Server ${data.version}`);
+  state.connected = true;
+  state.databases = data.databases;
+  renderDbs();
+  msg($('#connectMessage'), 'اتصال ذخیره‌شده به‌طور خودکار برقرار شد؛ نیازی به وارد کردن دوبارهٔ مشخصات نیست.');
+  return afterConnect(data.lastDatabase);
+}
+
+async function restoreSession() {
+  let data;
+  try {
+    data = await api('/api/session');
+  } catch {
+    return;
+  }
+  fillForm(data.config, data.remembered, data.passwordSaved);
+  if (!data.config) return;
+
+  if (data.connected && data.databases) {
+    await applySession(data);
+    return;
+  }
+
+  if (!data.remembered) {
+    setConnectedBadge(false);
+    return;
+  }
+
+  // The program may have restarted, so ask the backend to re-open the saved
+  // connection on its own (the stored password never leaves the server).
+  try {
+    const again = await api('/api/session/reconnect', { method: 'POST' });
+    await applySession(again);
+  } catch (error) {
+    setConnectedBadge(false);
+    msg($('#connectMessage'),
+      `${error.message} مشخصات از قبل پر شده است؛ رمز را بررسی و «تست اتصال» را بزنید.`,
+      true);
+  }
+}
+
+/* ---------- databases & tables ---------- */
 
 function renderDbs() {
   const host = $('#dbList');
@@ -118,8 +258,13 @@ async function loadTables(database) {
   try {
     const data = await api(`/api/tables?database=${encodeURIComponent(database)}`);
     state.tables = data.tables;
-    $('#tableCount').textContent = data.tables.length;
+    $('#tableCount').textContent = fa(data.tables.length);
     renderTables();
+    api('/api/session/database', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ database }),
+    }).catch(() => {});
   } catch (error) {
     $('#tableList').innerHTML = `<div class="error-text">${esc(error.message)}</div>`;
   }
@@ -141,7 +286,7 @@ function renderTables() {
       const button = document.createElement('button');
       const changed = changeCountFor(table.schema, table.name);
       button.className = `table-item ${state.table === table.name && state.schema === table.schema ? 'active' : ''}`;
-      button.innerHTML = `<span>▤</span><span class="table-name">${esc(table.name)}<small>${esc(table.schema)}</small></span>${changed ? `<span class="change-badge" title="${changed.toLocaleString('fa-IR')} فیلد تغییرکرده">${changed.toLocaleString('fa-IR')} تغییر</span>` : ''}<span class="row-num">${Number(table.rowCount).toLocaleString('fa-IR')}</span>`;
+      button.innerHTML = `<span>▤</span><span class="table-name">${esc(table.name)}<small>${esc(table.schema)}</small></span>${changed ? `<span class="change-badge" title="${fa(changed)} فیلد تغییرکرده">${fa(changed)} تغییر</span>` : ''}<span class="row-num">${fa(table.rowCount)}</span>`;
       button.onclick = () => selectTable(table.schema, table.name);
       host.append(button);
     });
@@ -156,6 +301,14 @@ $('#refreshDbs').onclick = () => state.connected && api('/api/databases')
   })
   .catch((error) => toast(error.message, true));
 
+/* ---------- views ---------- */
+
+function showWelcome() {
+  $('#welcome').classList.remove('hidden');
+  $('#tableView').classList.add('hidden');
+  $('#changesView').classList.add('hidden');
+}
+
 function showChangesView() {
   $('#welcome').classList.add('hidden');
   $('#tableView').classList.add('hidden');
@@ -163,6 +316,7 @@ function showChangesView() {
 }
 
 function showRecordsView() {
+  stopWatchPolling();
   $('#welcome').classList.add('hidden');
   $('#changesView').classList.add('hidden');
   $('#tableView').classList.remove('hidden');
@@ -181,25 +335,30 @@ async function selectTable(schema, table) {
   $('#columnDrawer').classList.add('hidden');
   renderTables();
   showChangesView();
-  renderChanges();
+  if (state.changesMode === 'new') {
+    await startWatch(schema, table);
+  } else {
+    renderChanges();
+  }
 }
 
-function openRecords(schema, table) {
+async function openRecords(schema, table, changedOnly = true) {
   state.schema = schema;
   state.table = table;
   state.page = 1;
-  state.changedOnly = false;
+  state.changedOnly = changedOnly;
   $('#selectedTable').textContent = `${schema}.${table}`;
   $('#crumb').textContent = state.database;
   $('#columnDrawer').classList.add('hidden');
   renderTables();
   showRecordsView();
-  loadRows();
+  await loadRows();
 }
 
 $('#backToChanges').onclick = () => {
   state.changesFilter = null;
   showChangesView();
+  startWatchPolling();
   renderChanges();
 };
 
@@ -207,6 +366,75 @@ $('#showAllChanges').onclick = () => {
   state.changesFilter = null;
   renderChanges();
 };
+
+$('#latestModeBtn').onclick = () => setChangesMode('latest');
+$('#allModeBtn').onclick = () => setChangesMode('all');
+$('#newRecordsModeBtn').onclick = () => setChangesMode('new');
+
+function setChangesMode(mode) {
+  state.changesMode = mode;
+  if (mode === 'new' && state.table) {
+    state.watch ? checkWatch() : startWatch(state.schema, state.table);
+  }
+  startWatchPolling();
+  renderChanges();
+}
+
+/* ---------- new records added by other programs ---------- */
+
+function stopWatchPolling() {
+  if (state.watchTimer) {
+    clearInterval(state.watchTimer);
+    state.watchTimer = null;
+  }
+}
+
+function startWatchPolling() {
+  stopWatchPolling();
+  const polling = state.changesMode === 'new' && state.watchAuto && state.table && state.connected;
+  if (!polling) return;
+  state.watchTimer = setInterval(() => {
+    if (state.changesMode === 'new' && state.table) checkWatch(true);
+  }, 10000);
+}
+
+async function startWatch(schema, table) {
+  stopWatchPolling();
+  state.watch = { loading: true };
+  renderChanges();
+  try {
+    const data = await api('/api/watch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ database: state.database, schema, table }),
+    });
+    state.watch = data;
+  } catch (error) {
+    state.watch = { error: error.message };
+  }
+  renderChanges();
+  startWatchPolling();
+}
+
+async function checkWatch(silent = false) {
+  if (!state.table) return;
+  try {
+    const query = new URLSearchParams({ database: state.database, schema: state.schema, table: state.table });
+    const data = await api(`/api/watch/check?${query}`);
+    const before = state.watch?.newCount || 0;
+    state.watch = data;
+    renderChanges();
+    if (data.newCount > before) {
+      toast(`${fa(data.newCount)} رکورد تازه در ${state.schema}.${state.table} پیدا شد.`);
+    } else if (!silent && data.baselineCreated) {
+      toast('وضعیت پایه ثبت شد؛ از این پس رکوردهای تازه نمایش داده می‌شوند.');
+    }
+  } catch (error) {
+    if (!silent) toast(error.message, true);
+    state.watch = { ...(state.watch || {}), error: error.message };
+    renderChanges();
+  }
+}
 
 async function loadChanges() {
   try {
@@ -220,14 +448,135 @@ async function loadChanges() {
   }
 }
 
+function newestChange() {
+  if (!state.changes.length) return null;
+  const group = state.changes[0];
+  const change = group.changes[0];
+  if (!change) return null;
+  return { group, change };
+}
+
+function latestChangeCard({ group, change }, othersCount) {
+  const fieldName = esc(change.field);
+  const key = esc(change.keyDisplay || change.key);
+  return `
+    <section class="change-group latest-change">
+      <div class="change-group-head">
+        <div>
+          <h3>${esc(group.schema)}.${esc(group.table)} <span class="db-tag">${esc(group.database)}</span></h3>
+          <span class="change-group-meta">آخرین تغییر ثبت‌شده · ${esc(change.time)}</span>
+        </div>
+        <div class="head-actions">
+          <button type="button" class="btn subtle" data-records-schema="${esc(group.schema)}" data-records-table="${esc(group.table)}">رکوردهای تغییرکرده</button>
+          <button type="button" class="btn subtle" data-all-records-schema="${esc(group.schema)}" data-all-records-table="${esc(group.table)}">همهٔ رکوردها</button>
+        </div>
+      </div>
+      <div class="latest-grid">
+        <div class="latest-item"><span>کلید رکورد</span><b>${key}</b></div>
+        <div class="latest-item"><span>فیلد تغییرکرده</span><b class="latest-field">${fieldName}</b></div>
+        <div class="latest-item is-value"><span>مقدار ثبت‌شده</span><b>${valueHtml(change.new)}</b></div>
+        <div class="latest-item"><span>مقدار قبلی</span><b>${valueHtml(change.old)}</b></div>
+        <div class="latest-item wide"><span>شرح کار</span><b>${esc(change.description)}</b></div>
+      </div>
+      <div class="latest-foot">${othersCount > 0
+        ? `فقط همین یک مورد نمایش داده می‌شود؛ ${fa(othersCount)} تغییر ثبت‌شدهٔ دیگر پنهان شده است.`
+        : 'این تنها تغییر ثبت‌شده است.'}
+        <button type="button" class="linkish" id="latestShowAll">نمایش همهٔ تغییرات ثبت‌شده</button>
+      </div>
+    </section>`;
+}
+
+function newRecordsPanel() {
+  if (!state.table) {
+    return `<div class="empty-row">یک جدول را از فهرست کنار صفحه انتخاب کنید تا رکوردهای تازهٔ همان جدول پایش شود.
+      <div class="empty-actions">رکوردهایی که در نرم‌افزار هلو یا SSMS (خارج از این برنامه) اضافه می‌شوند، اینجا و فقط همین‌ها نمایش داده می‌شوند.</div></div>`;
+  }
+  const watch = state.watch;
+  const head = (meta, actions = '') => `
+    <div class="change-group-head">
+      <div>
+        <h3>${esc(state.schema)}.${esc(state.table)} <span class="db-tag">${esc(state.database)}</span></h3>
+        <span class="change-group-meta">${meta}</span>
+      </div>
+      <div class="head-actions">${actions}</div>
+    </div>`;
+
+  if (!watch || watch.loading) {
+    return `<section class="change-group">${head('در حال آماده‌سازی پایش…')}
+      <div class="empty-row">لطفاً صبر کنید…</div></section>`;
+  }
+  if (watch.error) {
+    return `<section class="change-group">${head('پایش رکوردهای تازه', '<button type="button" class="btn subtle" id="watchRetry">تلاش دوباره</button>')}
+      <div class="error-text">${esc(watch.error)}</div></section>`;
+  }
+
+  const baseline = watch.baseline || {};
+  const records = watch.records || [];
+  const actions = `
+    <button type="button" class="btn subtle" id="watchCheck">بررسی فوری</button>
+    <button type="button" class="btn subtle" id="watchReset">به‌روزرسانی وضعیت پایه</button>`;
+  const meta = `وضعیت پایه: ${fa(baseline.count)} رکورد · از ${esc(baseline.time || '')} · بررسی خودکار هر ۱۰ ثانیه`;
+
+  const recordsHtml = records.length
+    ? records.map((record) => `
+      <div class="new-record">
+        <div class="new-record-head">
+          <b>${esc(record.keyDisplay)}</b>
+          <span>${fa(record.fieldCount)} فیلد مقداردار از ${fa(record.columnCount)} ستون</span>
+        </div>
+        <div class="new-record-fields">
+          ${record.fields.map((item) => `<div class="new-field"><span>${esc(item.name)}</span><b>${valueHtml(item.value)}</b></div>`).join('')}
+        </div>
+      </div>`).join('')
+    : `<div class="empty-row">هنوز رکورد تازه‌ای بعد از وضعیت پایه اضافه نشده است. اگر همین حالا در هلو یا SSMS رکوردی اضافه کنید، تا ۱۰ ثانیه بعد اینجا و فقط همین‌ها نمایش داده می‌شود.</div>`;
+
+  const summary = watch.newCount
+    ? `<div class="watch-summary">${fa(watch.newCount)} رکورد تازه${watch.removedCount ? ` · ${fa(watch.removedCount)} رکورد حذف‌شده` : ''}${watch.newCount > records.length ? ` · ${fa(records.length)} مورد اول نمایش داده شده` : ''}</div>`
+    : '';
+
+  return `<section class="change-group watch-panel">${head(meta, actions)}
+    ${summary}
+    <div class="watch-body">${recordsHtml}</div>
+    <div class="watch-foot">
+      <label class="remember-line"><span><input type="checkbox" id="watchAuto" ${state.watchAuto ? 'checked' : ''}> بررسی خودکار</span></label>
+      <span>هیچ داده‌ای در دیتابیس تغییر نمی‌کند؛ فقط کلیدهای جدول خوانده و مقایسه می‌شوند.</span>
+    </div>
+    ${watch.message ? `<div class="watch-note">${esc(watch.message)}</div>` : ''}
+  </section>`;
+}
+
+function bindNewRecordsActions() {
+  const retry = $('#watchRetry');
+  if (retry) retry.onclick = () => startWatch(state.schema, state.table);
+  const check = $('#watchCheck');
+  if (check) check.onclick = () => checkWatch();
+  const reset = $('#watchReset');
+  if (reset) reset.onclick = () => startWatch(state.schema, state.table);
+  const auto = $('#watchAuto');
+  if (auto) {
+    auto.onchange = () => {
+      state.watchAuto = auto.checked;
+      startWatchPolling();
+    };
+  }
+}
+
 function renderChanges(error = '') {
   const host = $('#changesGroups');
   const countLabel = $('#changesCount');
-  const filtered = state.changesFilter
-    ? state.changes.filter((group) =>
-      group.schema === state.changesFilter.schema && group.table === state.changesFilter.table)
-    : state.changes;
+  ['latest', 'new', 'all'].forEach((mode) => {
+    const button = $(`#${mode === 'new' ? 'newRecordsModeBtn' : mode === 'all' ? 'allModeBtn' : 'latestModeBtn'}`);
+    button.classList.toggle('active', state.changesMode === mode);
+    button.setAttribute('aria-pressed', String(state.changesMode === mode));
+  });
   $('#showAllChanges').classList.toggle('hidden', !state.changesFilter);
+
+  if (state.changesMode === 'new') {
+    countLabel.textContent = '';
+    host.innerHTML = newRecordsPanel();
+    bindNewRecordsActions();
+    return;
+  }
 
   if (error) {
     countLabel.textContent = '';
@@ -237,23 +586,54 @@ function renderChanges(error = '') {
 
   const totalFields = state.changes.reduce((sum, group) => sum + group.fieldCount, 0);
   countLabel.textContent = state.changes.length
-    ? `${state.changes.length.toLocaleString('fa-IR')} جدول تغییرکرده · ${totalFields.toLocaleString('fa-IR')} فیلد`
+    ? `${fa(state.changes.length)} جدول تغییرکرده · ${fa(totalFields)} فیلد`
     : '';
 
+  const emptyHtml = state.changesFilter
+    ? `<div class="empty-row">برای ${esc(state.changesFilter.schema)}.${esc(state.changesFilter.table)} هنوز تغییری از طریق برنامه ثبت نشده است؛ همهٔ رکوردهای جدول نمایش داده نمی‌شوند.
+         <div class="empty-actions"><button type="button" class="btn subtle" id="emptyOpenChanged">رکوردهای تغییرکرده</button><button type="button" class="btn subtle" id="emptyOpenRows">همهٔ رکوردها برای ویرایش</button></div></div>`
+    : '<div class="empty-row">هنوز تغییری از طریق این برنامه ثبت نشده است. پس از اولین ویرایش، فقط همان یک مورد با فیلد و مقدار ثبت‌شده در اینجا نمایش داده می‌شود.</div>';
+
   if (!state.changes.length) {
-    host.innerHTML = state.changesFilter
-      ? `<div class="empty-row">برای ${esc(state.changesFilter.schema)}.${esc(state.changesFilter.table)} هنوز تغییری ثبت نشده است. همهٔ رکوردها نمایش داده نمی‌شوند؛ برای ویرایش این جدول، «همهٔ رکوردها» را بزنید.<div class="empty-actions"><button type="button" class="btn subtle" id="emptyOpenRecords">همهٔ رکوردها</button></div></div>`
-      : '<div class="empty-row">هنوز تغییری از طریق این برنامه ثبت نشده است. پس از اولین ویرایش، جدول تغییرکرده و فیلدهای آن با مقدار ثبت‌شده در اینجا نمایش داده می‌شود.</div>';
-    const emptyButton = $('#emptyOpenRecords');
-    if (emptyButton) {
-      emptyButton.onclick = () => openRecords(state.changesFilter.schema, state.changesFilter.table);
-    }
+    host.innerHTML = emptyHtml;
+    bindEmptyActions();
     return;
   }
 
+  if (state.changesMode === 'latest') {
+    const newest = newestChange();
+    const latestGroup = newest.group;
+    const visibleGroup = state.changesFilter
+      ? state.changes.find((group) => group.schema === state.changesFilter.schema && group.table === state.changesFilter.table)
+      : null;
+    if (state.changesFilter && !visibleGroup) {
+      host.innerHTML = emptyHtml;
+      bindEmptyActions();
+      return;
+    }
+    const card = state.changesFilter
+      ? { group: visibleGroup, change: visibleGroup.changes[0] }
+      : newest;
+    const others = state.changesFilter
+      ? visibleGroup.fieldCount - 1
+      : totalFields - 1;
+    host.innerHTML = latestChangeCard(card, others);
+    $('#latestShowAll').onclick = () => {
+      state.changesMode = 'all';
+      renderChanges();
+    };
+    bindGroupActions();
+    return;
+  }
+
+  const filtered = state.changesFilter
+    ? state.changes.filter((group) =>
+      group.schema === state.changesFilter.schema && group.table === state.changesFilter.table)
+    : state.changes;
+
   if (!filtered.length) {
-    host.innerHTML = `<div class="empty-row">برای ${esc(state.changesFilter.schema)}.${esc(state.changesFilter.table)} هنوز تغییری ثبت نشده است. همهٔ رکوردها نمایش داده نمی‌شوند؛ برای ویرایش این جدول، «همهٔ رکوردها» را بزنید.<div class="empty-actions"><button type="button" class="btn subtle" id="emptyOpenRecords">همهٔ رکوردها</button></div></div>`;
-    $('#emptyOpenRecords').onclick = () => openRecords(state.changesFilter.schema, state.changesFilter.table);
+    host.innerHTML = emptyHtml;
+    bindEmptyActions();
     return;
   }
 
@@ -262,10 +642,11 @@ function renderChanges(error = '') {
       <div class="change-group-head">
         <div>
           <h3>${esc(group.schema)}.${esc(group.table)} <span class="db-tag">${esc(group.database)}</span></h3>
-          <span class="change-group-meta">${group.fieldCount.toLocaleString('fa-IR')} فیلد تغییرکرده · ${group.recordCount.toLocaleString('fa-IR')} رکورد · آخرین تغییر: ${esc(group.lastChange)}</span>
+          <span class="change-group-meta">${fa(group.fieldCount)} فیلد تغییرکرده · ${fa(group.recordCount)} رکورد · آخرین تغییر: ${esc(group.lastChange)}</span>
         </div>
         <div class="head-actions">
-          <button type="button" class="btn subtle" data-records-schema="${esc(group.schema)}" data-records-table="${esc(group.table)}">همهٔ رکوردها</button>
+          <button type="button" class="btn subtle" data-records-schema="${esc(group.schema)}" data-records-table="${esc(group.table)}">رکوردهای تغییرکرده</button>
+          <button type="button" class="btn subtle" data-all-records-schema="${esc(group.schema)}" data-all-records-table="${esc(group.table)}">همهٔ رکوردها</button>
         </div>
       </div>
       <div class="change-fields-wrap"><table class="change-fields-table">
@@ -273,10 +654,24 @@ function renderChanges(error = '') {
         <tbody>${group.changes.map((item) => `<tr><td class="changed-field"><b>${esc(item.field)}</b></td><td>${esc(item.keyDisplay || item.key)}</td><td class="registered-value">${valueHtml(item.new)}</td><td>${valueHtml(item.old)}</td><td>${esc(item.time)}</td><td>${esc(item.description)}</td></tr>`).join('')}</tbody>
       </table></div>
     </section>`).join('');
+  bindGroupActions();
+}
 
-  host.querySelectorAll('[data-records-schema]').forEach((button) => {
-    button.onclick = () => openRecords(button.dataset.recordsSchema, button.dataset.recordsTable);
+function bindGroupActions() {
+  document.querySelectorAll('[data-records-schema]').forEach((button) => {
+    button.onclick = () => openRecords(button.dataset.recordsSchema, button.dataset.recordsTable, true);
   });
+  document.querySelectorAll('[data-all-records-schema]').forEach((button) => {
+    button.onclick = () => openRecords(button.dataset.allRecordsSchema, button.dataset.allRecordsTable, false);
+  });
+}
+
+function bindEmptyActions() {
+  const schema = state.changesFilter?.schema;
+  const table = state.changesFilter?.table;
+  if (!schema) return;
+  $('#emptyOpenChanged').onclick = () => openRecords(schema, table, true);
+  $('#emptyOpenRows').onclick = () => openRecords(schema, table, false);
 }
 
 async function clearActivityHistory() {
@@ -297,6 +692,8 @@ async function clearActivityHistory() {
   }
 }
 $('#clearActivity').onclick = clearActivityHistory;
+
+/* ---------- record grid ---------- */
 
 async function loadRows() {
   const query = new URLSearchParams({
@@ -339,11 +736,11 @@ function renderRows() {
 
   if (!state.rows.length) {
     const emptyText = state.changedOnly
-      ? 'برای این جدول هنوز تغییر ذخیره‌شده‌ای وجود ندارد. برای دیدن همهٔ ستون‌ها، «همه ستون‌ها» را انتخاب کنید.'
+      ? 'هیچ رکورد تغییرکرده‌ای برای این جدول ثبت نشده است. برای دیدن یا ویرایش سایر رکوردها، «همه ستون‌ها» را انتخاب کنید.'
       : 'این جدول رکوردی ندارد.';
-    body.innerHTML = `<tr><td class="empty-row" colspan="${state.columns.length + 1}">${emptyText}</td></tr>`;
+    body.innerHTML = `<tr><td class="empty-row" colspan="${Math.max(1, state.columns.length + 1)}">${emptyText}</td></tr>`;
   } else {
-    body.innerHTML = state.rows.map((row, index) => `<tr><td class="row-index">${((state.page - 1) * state.pageSize + index + 1).toLocaleString('fa-IR')}</td>${state.columns.map((column) => {
+    body.innerHTML = state.rows.map((row, index) => `<tr><td class="row-index">${fa((state.page - 1) * state.pageSize + index + 1)}</td>${state.columns.map((column) => {
       const value = row[column.name];
       const type = String(column.type || '').toLowerCase();
       const editable = state.primaryKey.length && !column.primaryKey && !column.identity
@@ -357,13 +754,13 @@ function renderRows() {
   }
 
   $('#rowCount').textContent = state.changedOnly
-    ? `${state.total.toLocaleString('fa-IR')} رکورد تغییرکرده · ${state.changedColumns.length.toLocaleString('fa-IR')} ستون تغییرکرده`
-    : `${state.total.toLocaleString('fa-IR')} رکورد · ${state.columns.length} فیلد`;
-  $('#pageLabel').textContent = `صفحه ${state.page.toLocaleString('fa-IR')} از ${Math.max(1, Math.ceil(state.total / state.pageSize)).toLocaleString('fa-IR')}`;
+    ? `${fa(state.total)} رکورد تغییرکرده · ${fa(state.changedColumns.length)} ستون تغییرکرده`
+    : `${fa(state.total)} رکورد · ${fa(state.columns.length)} فیلد`;
+  $('#pageLabel').textContent = `صفحه ${fa(state.page)} از ${fa(Math.max(1, Math.ceil(state.total / state.pageSize)))}`;
   $('#prevPage').disabled = state.page <= 1;
   $('#nextPage').disabled = state.page * state.pageSize >= state.total;
   $('#tableNotice').textContent = state.changedOnly
-    ? 'حالت «فقط تغییرکرده‌ها»: کلید اصلی و ستون‌های تغییرکرده نمایش داده می‌شوند. برای ویرایش ستون دیگر، حالت «همه ستون‌ها» را انتخاب کنید.'
+    ? 'حالت «فقط تغییرکرده‌ها»: فقط رکوردهایی که از طریق برنامه تغییر کرده‌اند، همراه کلید اصلی و ستون‌های تغییرکرده نمایش داده می‌شوند.'
     : state.primaryKey.length
       ? 'برای ویرایش، روی مقدار خانه کلیک کنید. هر تغییر مستقیماً در SQL Server ذخیره می‌شود.'
       : 'این جدول کلید اصلی ندارد؛ برای جلوگیری از ویرایش اشتباه، ویرایش غیرفعال است.';
@@ -408,20 +805,22 @@ $('#schemaBtn').onclick = async () => {
   }
   try {
     const data = await api(`/api/columns?database=${encodeURIComponent(state.database)}&schema=${encodeURIComponent(state.schema)}&table=${encodeURIComponent(state.table)}`);
-    drawer.innerHTML = `<div class="schema-head"><b>ساختار ${esc(state.schema)}.${esc(state.table)}</b><span>${data.columns.length} ستون</span></div><div class="schema-grid">${data.columns.map((column) => `<div class="schema-col"><b>${esc(column.name)}</b><span>${esc(column.type)}${column.maxLength > 0 && column.maxLength < 8000 ? `(${column.maxLength})` : ''}</span><small>${column.primaryKey ? 'کلید اصلی · ' : ''}${column.nullable ? 'NULL مجاز' : 'اجباری'}${column.identity ? ' · Identity' : ''}${column.computed ? ' · محاسباتی' : ''}</small></div>`).join('')}</div>`;
+    drawer.innerHTML = `<div class="schema-head"><b>ساختار ${esc(state.schema)}.${esc(state.table)}</b><span>${fa(data.columns.length)} ستون</span></div><div class="schema-grid">${data.columns.map((column) => `<div class="schema-col"><b>${esc(column.name)}</b><span>${esc(column.type)}${column.maxLength > 0 && column.maxLength < 8000 ? `(${column.maxLength})` : ''}</span><small>${column.primaryKey ? 'کلید اصلی · ' : ''}${column.nullable ? 'NULL مجاز' : 'اجباری'}${column.identity ? ' · Identity' : ''}${column.computed ? ' · محاسباتی' : ''}</small></div>`).join('')}</div>`;
     drawer.classList.remove('hidden');
   } catch (error) {
     toast(error.message, true);
   }
 };
 
-function openEdit(index, field) {
+/* ---------- edit modal ---------- */
+
+function openEdit(index, fieldName) {
   const row = state.rows[index];
-  state.editing = { row, field };
-  $('#editTitle').textContent = field;
+  state.editing = { row, field: fieldName };
+  $('#editTitle').textContent = fieldName;
   $('#editContext').textContent = `${state.database} · ${state.schema}.${state.table} · ${state.primaryKey.map((key) => `${key} = ${row.__key[key]}`).join(' / ')}`;
-  $('#newValue').value = row[field] === null ? '' : row[field];
-  $('#newValue').dataset.wasNull = row[field] === null ? '1' : '0';
+  $('#newValue').value = row[fieldName] === null ? '' : row[fieldName];
+  $('#newValue').dataset.wasNull = row[fieldName] === null ? '1' : '0';
   $('#editDescription').value = '';
   $('#editError').classList.add('hidden');
   $('#editModal').classList.remove('hidden');
@@ -445,11 +844,11 @@ $('#saveEdit').onclick = async () => {
     msg($('#editError'), 'شرح تغییر را وارد کنید.', true);
     return;
   }
-  const { row, field } = state.editing;
+  const { row, field: fieldName } = state.editing;
   const wasNull = $('#newValue').dataset.wasNull === '1';
   const raw = $('#newValue').value;
   let value = wasNull && raw === '' ? null : raw;
-  const column = state.columns.find((item) => item.name === field);
+  const column = state.columns.find((item) => item.name === fieldName);
   const type = String(column.type || '').toLowerCase();
   if (value !== null && ['tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric', 'float', 'real', 'money', 'smallmoney'].includes(type)) {
     if (!value.trim() || Number.isNaN(Number(value))) {
@@ -475,16 +874,17 @@ $('#saveEdit').onclick = async () => {
         database: state.database,
         schema: state.schema,
         table: state.table,
-        field,
+        field: fieldName,
         key: row.__key,
         value,
         description,
       }),
     });
     closeModal();
+    state.changesMode = 'latest';
     await loadChanges();
     await loadRows();
-    toast('تغییر ذخیره شد؛ فقط آخرین مقدار این فیلد در فهرست تغییرات می‌ماند.');
+    toast('تغییر ذخیره شد؛ فقط همین مورد به‌عنوان آخرین تغییر نمایش داده می‌شود.');
   } catch (error) {
     msg($('#editError'), error.message, true);
   } finally {
@@ -492,3 +892,5 @@ $('#saveEdit').onclick = async () => {
     button.textContent = 'ذخیره در دیتابیس';
   }
 };
+
+restoreSession();

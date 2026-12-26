@@ -1,4 +1,8 @@
+import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import app as webapp
@@ -25,6 +29,21 @@ class AppTests(unittest.TestCase):
         self.client = webapp.app.test_client()
         webapp._connection = None
         webapp._activity.clear()
+        # Never touch the real user profile while testing saved connections.
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_config_env = os.environ.get('SQLMON_CONFIG_PATH')
+        os.environ['SQLMON_CONFIG_PATH'] = str(Path(self._tmp.name) / 'session.json')
+
+    def tearDown(self):
+        if self._old_config_env is None:
+            os.environ.pop('SQLMON_CONFIG_PATH', None)
+        else:
+            os.environ['SQLMON_CONFIG_PATH'] = self._old_config_env
+        self._tmp.cleanup()
+
+    def read_config_file(self):
+        path = Path(os.environ['SQLMON_CONFIG_PATH'])
+        return json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
 
     def test_home_loads(self):
         response = self.client.get('/')
@@ -157,6 +176,238 @@ class AppTests(unittest.TestCase):
         report = self.client.get('/api/report.md').get_data(as_text=True)
         self.assertNotIn('after', report)
 
+    def test_session_without_connection_reports_nothing_saved(self):
+        response = self.client.get('/api/session')
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json['connected'])
+        self.assertIsNone(response.json['config'])
+        self.assertFalse(response.json['remembered'])
+
+    def test_connect_remembers_connection_without_exposing_password(self):
+        connection = FakeConnection([FakeCursor(('DEV-SQL', '16.0')), FakeCursor(many=[('AppDB',), ('master',)])])
+        with patch.object(webapp, 'get_connection', return_value=connection):
+            response = self.client.post('/api/connect', json={
+                'server': 'localhost', 'auth': 'sql', 'username': 'reader',
+                'password': 'secret', 'remember': True, 'savePassword': True,
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json['remembered'])
+        saved = self.read_config_file()
+        self.assertEqual(saved['server'], 'localhost')
+        self.assertEqual(saved['password'], 'secret')
+        # Owner-only permissions so other users cannot read the password.
+        self.assertEqual(Path(os.environ['SQLMON_CONFIG_PATH']).stat().st_mode & 0o777, 0o600)
+
+        session = self.client.get('/api/session')
+        self.assertTrue(session.json['remembered'])
+        self.assertEqual(session.json['config']['username'], 'reader')
+        self.assertTrue(session.json['config']['hasPassword'])
+        self.assertNotIn('secret', session.get_data(as_text=True))
+
+    def test_connect_can_skip_password_and_forget_settings(self):
+        connection = FakeConnection([FakeCursor(('DEV-SQL', '16.0')), FakeCursor(many=[('AppDB',)])])
+        with patch.object(webapp, 'get_connection', return_value=connection):
+            self.client.post('/api/connect', json={
+                'server': 'localhost', 'auth': 'sql', 'username': 'reader',
+                'password': 'secret', 'remember': True, 'savePassword': False,
+            })
+        saved = self.read_config_file()
+        self.assertEqual(saved['password'], '')
+
+        response = self.client.post('/api/disconnect', json={'forget': True})
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(self.read_config_file())
+        self.assertIsNone(webapp._connection)
+
+    def test_connect_without_remember_clears_saved_settings(self):
+        webapp.write_saved_config({'server': 'old-host', 'auth': 'sql'})
+        connection = FakeConnection([FakeCursor(('DEV-SQL', '16.0')), FakeCursor(many=[('AppDB',)])])
+        with patch.object(webapp, 'get_connection', return_value=connection):
+            self.client.post('/api/connect', json={
+                'server': 'localhost', 'auth': 'sql', 'username': 'reader',
+                'password': 'secret', 'remember': False,
+            })
+        self.assertIsNone(self.read_config_file())
+
+    def test_remember_database_stores_last_database(self):
+        webapp.write_saved_config({'server': 'localhost', 'auth': 'sql', 'username': 'reader'})
+        response = self.client.post('/api/session/database', json={'database': 'HOLO001'})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json['saved'])
+        self.assertEqual(self.read_config_file()['lastDatabase'], 'HOLO001')
+        self.assertEqual(self.client.get('/api/session').json['lastDatabase'], 'HOLO001')
+
+    def test_saved_connection_is_restored_at_startup(self):
+        webapp.write_saved_config({
+            'server': 'localhost', 'auth': 'sql', 'username': 'reader',
+            'password': 'secret', 'legacy2008': True,
+        })
+        webapp._connection = None
+        webapp.restore_saved_connection()
+        try:
+            self.assertEqual(webapp._connection['server'], 'localhost')
+            self.assertEqual(webapp._connection['username'], 'reader')
+            self.assertFalse(webapp._connection['encrypt'])
+            session = self.client.get('/api/session')
+            self.assertEqual(session.json['config']['server'], 'localhost')
+            self.assertNotIn('secret', session.get_data(as_text=True))
+        finally:
+            webapp._connection = None
+
+    def test_saved_credentials_are_never_world_readable(self):
+        webapp.write_saved_config({'server': 'localhost', 'auth': 'sql', 'username': 'u', 'password': 'p'})
+        mode = Path(os.environ['SQLMON_CONFIG_PATH']).stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_session_reports_saved_settings_without_active_connection(self):
+        webapp.write_saved_config({
+            'server': 'localhost', 'auth': 'sql', 'username': 'reader',
+            'password': 'secret', 'lastDatabase': 'HOLO001',
+        })
+        response = self.client.get('/api/session')
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json['connected'])
+        self.assertTrue(response.json['remembered'])
+        self.assertEqual(response.json['config']['server'], 'localhost')
+        self.assertEqual(response.json['lastDatabase'], 'HOLO001')
+        self.assertNotIn('secret', response.get_data(as_text=True))
+
+    def test_reconnect_uses_saved_credentials_server_side(self):
+        webapp.write_saved_config({
+            'server': 'localhost', 'auth': 'sql', 'username': 'reader', 'password': 'secret',
+        })
+        webapp._connection = None
+        connection = FakeConnection([FakeCursor(('DEV-SQL', '16.0')), FakeCursor(many=[('AppDB',)])])
+        with patch.object(webapp, 'get_connection', return_value=connection):
+            response = self.client.post('/api/session/reconnect')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json['connected'])
+        self.assertEqual(response.json['databases'], ['AppDB'])
+        self.assertEqual(webapp._connection['password'], 'secret')
+        self.assertNotIn('secret', response.get_data(as_text=True))
+        webapp._connection = None
+
+    def test_reconnect_without_saved_settings_is_rejected(self):
+        response = self.client.post('/api/session/reconnect')
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(response.json['connected'])
+
+    def test_reconnect_refuses_when_password_was_not_saved(self):
+        webapp.write_saved_config({'server': 'localhost', 'auth': 'sql', 'username': 'reader', 'password': ''})
+        response = self.client.post('/api/session/reconnect')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('رمز', response.json['error'])
+
+    def watch_metadata(self):
+        return [
+            {'name': 'A_Code', 'type': 'varchar', 'identity': False, 'computed': False, 'primaryKey': True},
+            {'name': 'A_Name', 'type': 'nvarchar', 'identity': False, 'computed': False, 'primaryKey': False},
+            {'name': 'Sel_Price', 'type': 'float', 'identity': False, 'computed': False, 'primaryKey': False},
+        ]
+
+    def test_watch_finds_only_records_added_after_the_baseline(self):
+        webapp._watches.clear()
+        columns = self.watch_metadata()
+        baseline_rows = [('0201001', 'سرویس', 0), ('0201002', 'پفک', 1500000)]
+        with patch.object(webapp, 'get_connection', return_value=FakeConnection([])), \
+                patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'read_key_set', side_effect=self.fake_read_key_set(baseline_rows)):
+            response = self.client.post('/api/watch', json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'ARTICLE'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['baseline']['count'], 2)
+        self.assertEqual(response.json['newCount'], 0)
+
+        new_rows = baseline_rows + [('0201006', 'چی‌پس', 2000000)]
+        with patch.object(webapp, 'get_connection', return_value=FakeConnection([])), \
+                patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'read_key_set', side_effect=self.fake_read_key_set(new_rows)), \
+                patch.object(webapp, 'describe_new_records', side_effect=self.fake_describe_records):
+            response = self.client.get('/api/watch/check?database=HOLO001&schema=dbo&table=ARTICLE')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['newCount'], 1)
+        self.assertEqual(len(response.json['records']), 1)
+        record = response.json['records'][0]
+        self.assertEqual(record['keyDisplay'], 'A_Code=0201006')
+        names = [field['name'] for field in record['fields']]
+        self.assertEqual(names[0], 'A_Code')
+        self.assertIn('A_Name', names)
+        self.assertIn('چی‌پس', [field['value'] for field in record['fields']])
+        webapp._watches.clear()
+
+    def test_watch_creates_a_baseline_when_none_exists(self):
+        webapp._watches.clear()
+        columns = self.watch_metadata()
+        rows = [('0201001', 'سرویس', 0)]
+        with patch.object(webapp, 'get_connection', return_value=FakeConnection([])), \
+                patch.object(webapp, 'get_table_metadata', return_value=columns), \
+                patch.object(webapp, 'read_key_set', side_effect=self.fake_read_key_set(rows)):
+            response = self.client.get('/api/watch/check?database=HOLO001&schema=dbo&table=ARTICLE')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json['baselineCreated'])
+        self.assertEqual(response.json['newCount'], 0)
+        self.assertEqual(response.json['records'], [])
+        webapp._watches.clear()
+
+    def test_watch_refuses_table_without_primary_key(self):
+        with patch.object(webapp, 'get_connection', return_value=FakeConnection([])), \
+                patch.object(webapp, 'get_table_metadata', return_value=[
+                    {'name': 'Title', 'type': 'nvarchar', 'primaryKey': False,
+                     'identity': False, 'computed': False}]):
+            response = self.client.post('/api/watch', json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'Notes'})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('کلید اصلی', response.json['error'])
+
+    def test_describe_new_records_builds_keyed_query_and_hides_empty_fields(self):
+        cursor = FakeCursor(many=[('0201006', 'چی‌پس', None)])
+        conn = FakeConnection([cursor])
+        columns = self.watch_metadata()
+        records = webapp.describe_new_records(
+            conn, 'HOLO001', 'dbo', 'ARTICLE', ['A_Code'], columns,
+            [webapp.key_token(['0201006'])],
+        )
+        sql, params = cursor.calls[0]
+        self.assertIn('[ARTICLE]', sql)
+        self.assertIn('WHERE ([A_Code]=?)', sql)
+        self.assertEqual(params, ('0201006',))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['keyDisplay'], 'A_Code=0201006')
+        self.assertEqual([f['name'] for f in records[0]['fields']], ['A_Code', 'A_Name'])
+        self.assertEqual(records[0]['fieldCount'], 2)
+        self.assertEqual(records[0]['columnCount'], 3)
+
+    def test_watch_can_be_stopped(self):
+        webapp._watches['HOLO001.dbo.ARTICLE'] = {'tokens': set(), 'count': 0, 'time': 'x', 'pk': ['A_Code']}
+        response = self.client.delete('/api/watch', json={'database': 'HOLO001', 'schema': 'dbo', 'table': 'ARTICLE'})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json['stopped'])
+        self.assertEqual(webapp._watches, {})
+
+    def fake_read_key_set(self, rows):
+        def inner(conn, database, schema, table):
+            return {webapp.key_token([row[0]]) for row in rows}, ['A_Code'], self.watch_metadata()
+        return inner
+
+    def fake_describe_records(self, conn, database, schema, table, pk, cols, tokens):
+        return [{
+            'key': {'A_Code': '0201006'},
+            'keyDisplay': 'A_Code=0201006',
+            'fields': [
+                {'name': 'A_Code', 'value': '0201006'},
+                {'name': 'A_Name', 'value': 'چی‌پس'},
+                {'name': 'Sel_Price', 'value': 2000000},
+            ],
+            'fieldCount': 3,
+            'columnCount': 3,
+        }]
+
+    def test_html_and_assets_are_not_cached(self):
+        for path in ('/', '/static/app.js'):
+            response = self.client.get(path)
+            try:
+                self.assertIn('no-store', response.headers.get('Cache-Control', ''))
+            finally:
+                response.close()
+
     def test_report_download_is_markdown(self):
         response = self.client.get('/api/report.md')
         self.assertEqual(response.status_code, 200)
@@ -200,6 +451,20 @@ class AppTests(unittest.TestCase):
         self.assertEqual(by_field['Sel_Price']['new'], 1500000)
         self.assertEqual(by_field['A_Name']['new'], 'پک')
         self.assertNotIn('keyValue', by_field['Sel_Price'])
+
+    def test_changes_keep_newest_first_inside_the_same_second(self):
+        base = {
+            'time': '2026-12-26T10:00:00+00:00', 'database': 'AppDB',
+            'schema': 'dbo', 'table': 'ARTICLE', 'key': "{'A_Code': '0201002'}",
+            'keyDisplay': 'A_Code=0201002', 'keyValue': {'A_Code': '0201002'},
+        }
+        webapp.record_activity({**base, 'field': 'Sel_Price', 'old': 1, 'new': 2, 'description': 'اول'})
+        webapp.record_activity({**base, 'field': 'EndBuy_Price', 'old': 3, 'new': 4, 'description': 'دوم'})
+
+        tables = self.client.get('/api/changes').json['tables']
+        changes = tables[0]['changes']
+        self.assertEqual([c['field'] for c in changes], ['EndBuy_Price', 'Sel_Price'])
+        self.assertNotIn('seq', changes[0])
 
     def test_changes_empty_when_nothing_changed(self):
         response = self.client.get('/api/changes')

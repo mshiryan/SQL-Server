@@ -4,10 +4,11 @@ import json
 import os
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from threading import RLock
 from typing import Any
 
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, jsonify, make_response, render_template, request, send_file
 from io import BytesIO
 
 app = Flask(__name__)
@@ -15,6 +16,140 @@ app.config.update(JSON_SORT_KEYS=False, MAX_CONTENT_LENGTH=2 * 1024 * 1024)
 _lock = RLock()
 _connection: dict[str, Any] | None = None
 _activity: list[dict[str, Any]] = []
+_activity_seq = 0
+
+# Connection settings kept between runs so a browser refresh (or a restart of
+# the program) does not ask for the server/credentials again.  The file lives
+# in the user's home directory, never inside the repository, and is created
+# with owner-only permissions.
+_SAVED_CONFIG_KEYS = (
+    "server", "instance", "port", "auth", "driver",
+    "legacy2008", "username", "password", "lastDatabase",
+)
+_STATIC_VERSION = str(int(datetime.now().timestamp()))
+
+
+def _config_path() -> Path:
+    override = os.environ.get("SQLMON_CONFIG_PATH")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".holoo-sql-monitor.json"
+
+
+def read_saved_config() -> dict[str, Any]:
+    """Return the remembered connection settings, or an empty dict."""
+    try:
+        with open(_config_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: data[key] for key in _SAVED_CONFIG_KEYS if key in data}
+
+
+def write_saved_config(changes: dict[str, Any]) -> bool:
+    """Merge changes into the saved connection file (owner-only permissions)."""
+    config = read_saved_config()
+    config.update({key: changes[key] for key in _SAVED_CONFIG_KEYS if key in changes})
+    if not config.get("server"):
+        return False
+    path = _config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(config, handle, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def clear_saved_config() -> bool:
+    try:
+        _config_path().unlink()
+        return True
+    except OSError:
+        return False
+
+
+def connection_config_from(data: dict[str, Any]) -> dict[str, Any]:
+    """Build the runtime connection config from a form payload."""
+    auth = data.get("auth", "sql")
+    config = {
+        "server": str(data.get("server", "")).strip(),
+        "instance": str(data.get("instance", "")).strip(),
+        "port": str(data.get("port", "")).strip(),
+        "auth": auth,
+        "driver": data.get("driver", "ODBC Driver 17 for SQL Server"),
+        "encrypt": not bool(data.get("legacy2008", False)),
+    }
+    if auth == "sql":
+        config["username"] = str(data.get("username", "")).strip()
+        config["password"] = str(data.get("password", ""))
+    return config
+
+
+def public_connection_config() -> dict[str, Any] | None:
+    """Describe the active connection without ever returning the password."""
+    with _lock:
+        config = dict(_connection) if _connection else None
+    if not config:
+        return None
+    return {
+        "server": config.get("server", ""),
+        "instance": config.get("instance", ""),
+        "port": config.get("port", ""),
+        "auth": config.get("auth", "sql"),
+        "driver": config.get("driver", "ODBC Driver 17 for SQL Server"),
+        "legacy2008": not config.get("encrypt", True),
+        "username": config.get("username", ""),
+        "hasPassword": bool(config.get("password")),
+    }
+
+
+def saved_public_config() -> dict[str, Any] | None:
+    """Describe the remembered settings so the form can be pre-filled."""
+    saved = read_saved_config()
+    if not saved.get("server"):
+        return None
+    return {
+        "server": saved.get("server", ""),
+        "instance": saved.get("instance", ""),
+        "port": saved.get("port", ""),
+        "auth": saved.get("auth", "sql"),
+        "driver": saved.get("driver", "ODBC Driver 17 for SQL Server"),
+        "legacy2008": bool(saved.get("legacy2008", False)),
+        "username": saved.get("username", ""),
+        "hasPassword": bool(saved.get("password")),
+    }
+
+
+def restore_saved_connection() -> None:
+    """Reuse the saved settings right after start-up, before any browser call."""
+    global _connection
+    saved = read_saved_config()
+    if not saved.get("server"):
+        return
+    config = connection_config_from({
+        "server": saved.get("server", ""),
+        "instance": saved.get("instance", ""),
+        "port": saved.get("port", ""),
+        "auth": saved.get("auth", "sql"),
+        "driver": saved.get("driver", "ODBC Driver 17 for SQL Server"),
+        "legacy2008": bool(saved.get("legacy2008", False)),
+        "username": saved.get("username", ""),
+        "password": saved.get("password", ""),
+    })
+    with _lock:
+        _connection = config
+
+
+restore_saved_connection()
 
 
 def _activity_key_value(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -46,10 +181,14 @@ def record_activity(item: dict[str, Any]) -> None:
     This is deliberately an in-memory display/report history.  It never issues
     SQL and therefore cannot delete or roll back a value in SQL Server.
     """
+    global _activity_seq
     identity = _activity_identity(item)
+    stamped = dict(item)
     with _lock:
+        _activity_seq += 1
+        stamped["seq"] = _activity_seq
         _activity[:] = [old for old in _activity if _activity_identity(old) != identity]
-        _activity.append(item)
+        _activity.append(stamped)
 
 
 def activity_items(
@@ -67,9 +206,10 @@ def activity_items(
 
 
 def public_activity(item: dict[str, Any]) -> dict[str, Any]:
-    """Do not expose the internal structured key just to render the history table."""
+    """Do not expose the internal fields used only for ordering."""
     result = dict(item)
     result.pop("keyValue", None)
+    result.pop("seq", None)
     return result
 
 
@@ -93,7 +233,13 @@ def grouped_activity(database: str | None = None) -> list[dict[str, Any]]:
 
     result: list[dict[str, Any]] = []
     for (db_name, schema, table), group_items in groups.items():
-        ordered = sorted(group_items, key=lambda i: str(i.get("time", "")), reverse=True)
+        # Ordering uses a monotonic counter, so two edits inside the same
+        # second still show the newest one first.
+        ordered = sorted(
+            group_items,
+            key=lambda i: (i.get("seq", 0), str(i.get("time", ""))),
+            reverse=True,
+        )
         record_tokens = {
             json.dumps(_activity_key_value(i) or i.get("key", ""), sort_keys=True, default=str)
             for i in group_items
@@ -104,10 +250,13 @@ def grouped_activity(database: str | None = None) -> list[dict[str, Any]]:
             "table": table,
             "fieldCount": len(group_items),
             "recordCount": len(record_tokens),
-            "lastChange": max((str(i.get("time", "")) for i in group_items), default=""),
+            "lastChange": str(ordered[0].get("time", "")),
+            "lastSeq": ordered[0].get("seq", 0),
             "changes": [public_activity(i) for i in ordered],
         })
-    result.sort(key=lambda g: g["lastChange"], reverse=True)
+    result.sort(key=lambda g: (g.get("lastSeq", 0), g["lastChange"]), reverse=True)
+    for group in result:
+        group.pop("lastSeq", None)
     return result
 
 
@@ -193,27 +342,154 @@ def get_table_metadata(conn, database: str, schema: str, table: str):
     return cols
 
 
+# ---------------------------------------------------------------------------
+# New-record watching
+#
+# SQL Server 2008 has no reliable "what changed since" query without enabling
+# Change Tracking on the customer database, which this tool must not do.  So we
+# keep a set of primary keys per table and compare it with the live table: any
+# key which appeared later is a record added by another program (Holoo, SSMS).
+# Only keys are read, nothing is ever written to SQL Server.
+# ---------------------------------------------------------------------------
+_watches: dict[str, dict[str, Any]] = {}
+WATCH_KEY_LIMIT = 300_000
+WATCH_RECORD_LIMIT = 20
+WATCH_FIELD_LIMIT = 30
+
+
+def watch_id(database: str, schema: str, table: str) -> str:
+    return f"{database}.{schema}.{table}"
+
+
+def key_token(values: list[Any]) -> str:
+    return json.dumps(values, ensure_ascii=False, default=str)
+
+
+def read_key_set(conn, database: str, schema: str, table: str):
+    """Return (tokens, primary key names, columns) for the whole table."""
+    cols = get_table_metadata(conn, database, schema, table)
+    pk = [c["name"] for c in cols if c["primaryKey"]]
+    if not pk:
+        raise ValueError("این جدول کلید اصلی ندارد؛ تشخیص رکورد تازه ممکن نیست.")
+    qtable = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    select = ", ".join(quote_identifier(name) for name in pk)
+    tokens: set[str] = set()
+    for row in conn.cursor().execute(f"SELECT {select} FROM {qtable}").fetchall():
+        tokens.add(key_token([json_value(row[index]) for index in range(len(pk))]))
+        if len(tokens) > WATCH_KEY_LIMIT:
+            raise ValueError(
+                f"این جدول بیش از {WATCH_KEY_LIMIT:,} رکورد دارد؛ پایش رکورد تازه برای آن سنگین است."
+            )
+    return tokens, pk, cols
+
+
+def describe_new_records(conn, database, schema, table, pk, cols, tokens):
+    """Read the rows whose primary keys appeared after the baseline."""
+    names = [c["name"] for c in cols]
+    qtable = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    select = ", ".join(quote_identifier(name) for name in names)
+    conditions, params = [], []
+    for token in tokens:
+        conditions.append("(" + " AND ".join(f"{quote_identifier(k)}=?" for k in pk) + ")")
+        params.extend(json.loads(token))
+    rows = conn.cursor().execute(
+        f"SELECT {select} FROM {qtable} WHERE " + " OR ".join(conditions), tuple(params)
+    ).fetchall()
+    records = []
+    for row in rows:
+        values = {name: json_value(value) for name, value in zip(names, row)}
+        fields = [
+            {"name": name, "value": values[name]}
+            for name in names
+            if values[name] is not None and str(values[name]).strip() != ""
+        ]
+        # Primary keys first, because they identify the new record.
+        fields.sort(key=lambda item: pk.index(item["name"]) if item["name"] in pk else len(pk))
+        key_value = {name: values[name] for name in pk}
+        records.append({
+            "key": key_value,
+            "keyDisplay": ", ".join(f"{name}={activity_text(key_value[name])}" for name in pk),
+            "fields": fields[:WATCH_FIELD_LIMIT],
+            "fieldCount": len(fields),
+            "columnCount": len(names),
+        })
+    records.sort(key=lambda item: str(item["keyDisplay"]))
+    return records
+
+
+def watch_state(watch_id_value: str) -> dict[str, Any] | None:
+    with _lock:
+        watch = _watches.get(watch_id_value)
+        if not watch:
+            return None
+        return {
+            "baseline": {
+                "count": watch["count"],
+                "time": watch["time"],
+                "primaryKey": list(watch["pk"]),
+            },
+        }
+
+
+def store_watch(database, schema, table, tokens, pk, cols) -> dict[str, Any]:
+    """Remember the given key set as the baseline and describe it."""
+    entry = {
+        "tokens": tokens,
+        "count": len(tokens),
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "pk": pk,
+    }
+    with _lock:
+        _watches[watch_id(database, schema, table)] = entry
+    return {
+        "watching": True,
+        "database": database,
+        "schema": schema,
+        "table": table,
+        "baseline": {
+            "count": entry["count"],
+            "time": entry["time"],
+            "primaryKey": pk,
+            "columnCount": len(cols),
+        },
+        "newCount": 0,
+        "removedCount": 0,
+        "records": [],
+        "currentCount": len(tokens),
+    }
+
+
+def start_watch(conn, database, schema, table) -> dict[str, Any]:
+    tokens, pk, cols = read_key_set(conn, database, schema, table)
+    return store_watch(database, schema, table, tokens, pk, cols)
+
+
+@app.after_request
+def prevent_stale_assets(response):
+    """A local tool is updated often; never let the browser keep old JS/HTML."""
+    if request.path == "/" or request.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
+
+
 @app.get("/")
 def home():
-    return render_template("index.html")
+    return render_template("index.html", static_version=_STATIC_VERSION)
 
 
 @app.post("/api/connect")
 def connect():
     global _connection
     data = request.get_json(silent=True) or {}
-    auth = data.get("auth", "sql")
-    server = str(data.get("server", "")).strip()
-    if not server:
+    config = connection_config_from(data)
+    if not config["server"]:
         return jsonify(error="نام سرور را وارد کنید."), 400
-    if data.get("instance") and data.get("port"):
+    if config["instance"] and config["port"]:
         return jsonify(error="پورت و Instance را هم‌زمان وارد نکنید."), 400
-    config = {"server": server, "instance": str(data.get("instance", "")).strip(), "port": str(data.get("port", "")).strip(),
-              "auth": auth, "driver": data.get("driver", "ODBC Driver 17 for SQL Server"), "encrypt": not bool(data.get("legacy2008", False))}
-    if auth == "sql":
-        config["username"] = str(data.get("username", "")).strip()
-        config["password"] = str(data.get("password", ""))
-        if not config["username"] or not config["password"]:
+    if config["auth"] == "sql":
+        if not config.get("username") or not config.get("password"):
             return jsonify(error="نام کاربری و رمز SQL را وارد کنید."), 400
     with _lock:
         _connection = config
@@ -221,11 +497,106 @@ def connect():
         with get_connection("master") as conn:
             row = conn.cursor().execute("SELECT CAST(SERVERPROPERTY('ServerName') AS nvarchar(128)), CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(30))").fetchone()
             dbs = conn.cursor().execute("SELECT name FROM sys.databases WHERE state_desc='ONLINE' ORDER BY name").fetchall()
-        return jsonify(connected=True, serverName=row[0], version=row[1], databases=[r[0] for r in dbs])
+        remembered = False
+        if data.get("remember", True):
+            saved = {key: config.get(key) for key in ("server", "instance", "port", "auth", "driver")}
+            saved["legacy2008"] = bool(data.get("legacy2008", False))
+            saved["username"] = config.get("username", "")
+            saved["password"] = config.get("password", "") if data.get("savePassword", True) else ""
+            remembered = write_saved_config(saved)
+        else:
+            clear_saved_config()
+        return jsonify(connected=True, serverName=row[0], version=row[1],
+                       databases=[r[0] for r in dbs], remembered=remembered,
+                       lastDatabase=read_saved_config().get("lastDatabase", ""))
     except Exception as exc:
         with _lock:
             _connection = None
         return jsonify(connected=False, error=f"اتصال برقرار نشد: {exc}"), 503
+
+
+def probe_connection() -> dict[str, Any]:
+    """Open the remembered connection and describe the server for the UI."""
+    try:
+        with get_connection("master") as conn:
+            row = conn.cursor().execute(
+                "SELECT CAST(SERVERPROPERTY('ServerName') AS nvarchar(128)), "
+                "CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(30))"
+            ).fetchone()
+            dbs = [r[0] for r in conn.cursor().execute(
+                "SELECT name FROM sys.databases WHERE state_desc='ONLINE' ORDER BY name"
+            ).fetchall()]
+        return {"connected": True, "serverName": row[0], "version": row[1], "databases": dbs}
+    except Exception as exc:
+        return {"connected": False, "error": f"اتصال ذخیره‌شده برقرار نشد: {exc}"}
+
+
+def session_payload() -> dict[str, Any]:
+    saved = read_saved_config()
+    active = public_connection_config()
+    payload: dict[str, Any] = {
+        "connected": active is not None,
+        "config": active or saved_public_config(),
+        "remembered": bool(saved.get("server")),
+        "lastDatabase": saved.get("lastDatabase", ""),
+        "passwordSaved": bool(saved.get("password")),
+    }
+    if active is None:
+        return payload
+    payload.update(probe_connection())
+    return payload
+
+
+@app.get("/api/session")
+def session_info():
+    """Describe the current connection so a page refresh needs no re-entry."""
+    return jsonify(session_payload())
+
+
+@app.post("/api/session/reconnect")
+def reconnect():
+    """Re-open the saved connection server-side, without the password crossing the wire."""
+    global _connection
+    with _lock:
+        config = dict(_connection) if _connection else None
+    if not config:
+        saved = read_saved_config()
+        if not saved.get("server"):
+            return jsonify(connected=False,
+                           error="اطلاعات ذخیره‌شدهٔ اتصال پیدا نشد؛ یک بار مشخصات را وارد کنید."), 404
+        config = connection_config_from(saved)
+        if config["auth"] == "sql" and not config.get("password"):
+            return jsonify(connected=False,
+                           error="رمز ذخیره نشده است؛ رمز عبور را وارد و «تست اتصال» را بزنید."), 400
+        with _lock:
+            _connection = config
+    payload = session_payload()
+    payload["config"] = public_connection_config()
+    status = 200 if payload.get("connected") else 503
+    return jsonify(payload), status
+
+
+@app.post("/api/session/database")
+def remember_database():
+    """Remember the database the user opened last."""
+    data = request.get_json(silent=True) or {}
+    try:
+        database = ensure_db_name(str(data.get("database", "")))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    saved = write_saved_config({"lastDatabase": database})
+    return jsonify(saved=saved, database=database)
+
+
+@app.post("/api/disconnect")
+def disconnect():
+    """Forget the in-memory connection and, optionally, the saved settings."""
+    global _connection
+    data = request.get_json(silent=True) or {}
+    with _lock:
+        _connection = None
+    forgotten = clear_saved_config() if data.get("forget", True) else False
+    return jsonify(disconnected=True, forgotten=forgotten)
 
 
 @app.get("/api/databases")
@@ -439,6 +810,83 @@ def changes():
         )
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
+
+
+@app.post("/api/watch")
+def create_watch():
+    """Remember the current primary keys of a table as the baseline."""
+    data = request.get_json(silent=True) or {}
+    try:
+        database = ensure_db_name(str(data.get("database", "")))
+        schema, table = str(data.get("schema", "dbo")), str(data.get("table", ""))
+        with get_connection(database) as conn:
+            payload = start_watch(conn, database, schema, table)
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(error=str(exc)), 503
+
+
+@app.get("/api/watch/check")
+def check_watch():
+    """List only the records that appeared after the baseline was taken."""
+    try:
+        database = ensure_db_name(request.args.get("database", ""))
+        schema = request.args.get("schema", "dbo")
+        table = request.args.get("table", "")
+        identifier = watch_id(database, schema, table)
+        with get_connection(database) as conn:
+            tokens, pk, cols = read_key_set(conn, database, schema, table)
+            watch = watch_state(identifier)
+            if watch is None:
+                payload = store_watch(database, schema, table, tokens, pk, cols)
+                payload["baselineCreated"] = True
+                payload["message"] = (
+                    "وضعیت پایه همین حالا ثبت شد؛ از این لحظه هر رکورد تازه‌ای که "
+                    "(حتی از نرم‌افزار هلو یا SSMS) اضافه شود اینجا نمایش داده می‌شود."
+                )
+                return jsonify(payload)
+            with _lock:
+                baseline_tokens = set(_watches[identifier]["tokens"])
+            new_tokens = tokens - baseline_tokens
+            removed_tokens = baseline_tokens - tokens
+            new_tokens_sorted = sorted(new_tokens)
+            records = describe_new_records(
+                conn, database, schema, table, pk, cols,
+                new_tokens_sorted[:WATCH_RECORD_LIMIT],
+            )
+        payload = watch or {}
+        payload.update(
+            watching=True,
+            database=database,
+            schema=schema,
+            table=table,
+            baselineCreated=False,
+            newCount=len(new_tokens),
+            removedCount=len(removed_tokens),
+            records=records,
+            recordLimit=WATCH_RECORD_LIMIT,
+            currentCount=len(tokens),
+        )
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(error=str(exc)), 503
+
+
+@app.delete("/api/watch")
+def stop_watch():
+    data = request.get_json(silent=True) or {}
+    try:
+        database = ensure_db_name(str(data.get("database", "")))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    identifier = watch_id(database, str(data.get("schema", "dbo")), str(data.get("table", "")))
+    with _lock:
+        removed = _watches.pop(identifier, None) is not None
+    return jsonify(stopped=removed)
 
 
 @app.post("/api/activity/clear")
