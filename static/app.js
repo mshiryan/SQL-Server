@@ -63,6 +63,10 @@ const state = {
   trackTimer: null,
   trackBusy: false,
   trackState: null,
+  liveTimer: null,
+  lastTrackCheckAt: '',
+  lastDetection: null,
+  detectedCount: 0,
 };
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -106,7 +110,7 @@ function toast(text, error = false) {
 
 /* ---------- page/version handshake ---------- */
 
-const APP_VERSION = '4.3.0';
+const APP_VERSION = '4.4.0';
 
 function showVersionBanner(pageVersion, serverVersion) {
   if (document.getElementById('versionWarning')) return;
@@ -231,6 +235,8 @@ function applyConnection(databases, serverName, version) {
   state.databases = databases;
   setConnectedBadge(true, `${serverName}  ·  SQL Server ${version}`);
   renderDbs();
+  startLiveTicker();
+  renderLiveBar();
 }
 
 async function afterConnect(preferredDatabase = '') {
@@ -263,8 +269,14 @@ on('#disconnectBtn', 'click', async () => {
   stopDatabasePolling();
   stopTableTracking();
   state.trackState = null;
+  state.lastDetection = null;
+  state.detectedCount = 0;
+  state.lastTrackCheckAt = '';
+  const counter = $('#liveCount');
+  if (counter) counter.classList.add('hidden');
   renderTrackStatus();
   renderWatchStatus();
+  renderLiveBar();
   setConnectedBadge(false);
   $('#dbList').innerHTML = '<div class="placeholder">برای شروع، ابتدا به سرور وصل شوید.</div>';
   $('#tablePane').classList.add('hidden');
@@ -338,6 +350,90 @@ async function restoreSession() {
   }
 }
 
+/* ---------- live status bar ----------
+ * Answers one question at any moment: has the program noticed the change?
+ */
+const timeAgo = (iso) => {
+  if (!iso) return '';
+  const diff = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diff < 2) return 'همین حالا';
+  if (diff < 60) return `${fa(diff)} ثانیه پیش`;
+  if (diff < 3600) return `${fa(Math.round(diff / 60))} دقیقه پیش`;
+  return formatWhen(iso);
+};
+
+function setLiveBar(kind, title, detail, meta = '') {
+  const bar = $('#liveBar');
+  bar.className = `live-bar ${kind}`;
+  $('#liveTitle').textContent = title;
+  $('#liveDetail').textContent = detail || '';
+  $('#liveMeta').textContent = meta;
+}
+
+function renderLiveBar() {
+  if (!state.connected) {
+    setLiveBar('off', 'پایش زنده غیرفعال است', 'برای شروع، به SQL Server وصل شوید.');
+    return;
+  }
+
+  const track = state.trackState;
+  const detection = state.lastDetection;
+  const checkAge = track && track.ok ? timeAgo(state.lastTrackCheckAt || state.lastPollAt) : timeAgo(state.lastPollAt);
+  const meta = checkAge ? `آخرین بررسی: ${checkAge}` : '';
+
+  if (detection) {
+    const values = `${detection.field}: ${detection.old ?? 'NULL'} → ${detection.new ?? 'NULL'}`;
+    setLiveBar('detected', '✔ تغییر شناسایی شد',
+      `${detection.schema}.${detection.table} · ${detection.keyDisplay || ''} · ${values} · ${formatWhen(detection.at)}`,
+      meta);
+    return;
+  }
+
+  if (!track) {
+    setLiveBar('wait', '✔ مطلع هستم — پایش دیتابیس روشن است',
+      'برای دیدن ویرایش‌های داخل هلو، جدولی که تغییر می‌دهید را از فهرست سمت راست باز نگه دارید. هنوز تغییری شناسایی نشده است.',
+      meta);
+    return;
+  }
+  if (track.loading) {
+    setLiveBar('wait', 'در حال آماده‌سازی پایش…', `${track.schema}.${track.table}`, meta);
+    return;
+  }
+  if (!track.ok) {
+    setLiveBar('error', '✖ پایش تغییر این جدول ممکن نیست',
+      `${track.schema}.${track.table} — ${track.error || 'دلیل نامشخص'}`,
+      meta);
+    return;
+  }
+  setLiveBar('live', '✔ مطلع و آماده‌ام — منتظر تغییر در هلو…',
+    `پایش زنده روی ${track.schema}.${track.table} (${fa(track.rowCount)} رکورد) · هر ۱۲ ثانیه`,
+    meta);
+}
+
+function noteDetection(change) {
+  state.lastDetection = {
+    at: new Date().toISOString(),
+    schema: change.schema, table: change.table,
+    field: change.field, old: change.old, new: change.new,
+    keyDisplay: change.keyDisplay,
+  };
+  state.detectedCount += 1;
+  const counter = $('#liveCount');
+  if (counter) {
+    counter.textContent = `${fa(state.detectedCount)} تغییر از زمان اتصال`;
+    counter.classList.remove('hidden');
+  }
+  renderLiveBar();
+}
+
+function startLiveTicker() {
+  if (state.liveTimer) return;
+  state.liveTimer = setInterval(() => {
+    if (!state.connected) return;
+    renderLiveBar();
+  }, 1000);
+}
+
 /* ---------- row-level tracking of the open table ----------
  * Editing a record does not add a row, so the count watcher cannot see it.
  * For the table that is open we keep the SQL checksum of every row and read
@@ -362,10 +458,13 @@ async function startTableTracking(schema, table) {
       body: JSON.stringify({ database: state.database, schema, table }),
     });
     state.trackState = { ...data, ok: true };
+    state.lastDetection = null;
+    state.lastTrackCheckAt = new Date().toISOString();
   } catch (error) {
     state.trackState = { ok: false, error: error.message, schema, table };
   }
   renderTrackStatus();
+  renderLiveBar();
   if (state.trackState?.ok) {
     state.trackTimer = setInterval(() => checkTableTracking(true), 12000);
   }
@@ -380,6 +479,8 @@ async function checkTableTracking(silent = false) {
       database: state.database, schema: track.schema, table: track.table,
     });
     const data = await api(`/api/track/check?${query}`);
+    state.lastTrackCheckAt = new Date().toISOString();
+    if (data.tracking) renderLiveBar();
     if (!data.tracking) {
       await startTableTracking(track.schema, track.table);
       return;
@@ -388,14 +489,19 @@ async function checkTableTracking(silent = false) {
     if (total > 0) {
       state.trackState = { ...track, lastChangeAt: new Date().toISOString(), lastChange: data };
       await loadChanges();
-      const sample = (data.changes || []).slice(0, 2)
+      const changes = data.changes || [];
+      changes.forEach((change) => {
+        noteDetection({ ...change, schema: track.schema, table: track.table });
+      });
+      const sample = changes.slice(0, 2)
         .map((change) => `${change.field}: ${change.old ?? 'NULL'} → ${change.new ?? 'NULL'}`)
         .join(' · ');
-      toast(`تغییر در ${track.schema}.${track.table} شناسایی شد${sample ? ` — ${sample}` : ''}`);
+      toast(`✔ تغییر در ${track.schema}.${track.table} شناسایی شد${sample ? ` — ${sample}` : ''}`);
     } else if (!silent) {
       toast('هیچ تغییری در این جدول پیدا نشد.');
     }
     renderTrackStatus();
+    renderLiveBar();
   } catch (error) {
     if (!silent) toast(error.message, true);
   } finally {
@@ -453,11 +559,18 @@ async function pollDatabaseChanges(silent = false) {
     const data = await api(`/api/changed-tables?database=${encodeURIComponent(state.database)}`);
     state.lastPollAt = new Date().toISOString();
     renderWatchStatus();
+    renderLiveBar();
     if (data.baselineCreated) {
       if (!silent) toast('وضعیت پایهٔ دیتابیس ثبت شد؛ از این پس رکوردهای تازه خودکار شناسایی می‌شوند.');
       return;
     }
     if (data.newCount > 0) {
+      (data.tables || []).forEach((table) => {
+        (table.records || []).forEach((record) => noteDetection({
+          schema: table.schema, table: table.table, field: '(رکورد جدید)',
+          old: null, new: record.keyDisplay, keyDisplay: record.keyDisplay,
+        }));
+      });
       const names = (data.tables || []).filter((table) => table.detected > 0)
         .map((table) => `${table.schema}.${table.table}`);
       await loadChanges();
@@ -511,6 +624,7 @@ async function loadTables(database) {
     state.lastPollAt = '';
     startDatabasePolling();
     pollDatabaseChanges(true);
+    restoreLastTable(database);
     api('/api/session/database', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -519,6 +633,20 @@ async function loadTables(database) {
   } catch (error) {
     $('#tableList').innerHTML = `<div class="error-text">${esc(error.message)}</div>`;
   }
+}
+
+function restoreLastTable(database) {
+  let saved;
+  try {
+    saved = JSON.parse(localStorage.getItem('holooLastTable') || 'null');
+  } catch {
+    saved = null;
+  }
+  if (!saved || saved.database !== database) return;
+  const exists = state.tables.some((table) =>
+    table.schema === saved.schema && table.name === saved.table);
+  if (!exists || (state.table === saved.table && state.schema === saved.schema)) return;
+  selectTable(saved.schema, saved.table);
 }
 
 function changeCountFor(schema, table) {
@@ -637,6 +765,11 @@ async function selectTable(schema, table) {
   $('#selectedTable').textContent = `${schema}.${table}`;
   $('#crumb').textContent = state.database;
   $('#columnDrawer').classList.add('hidden');
+  try {
+    localStorage.setItem('holooLastTable', JSON.stringify({
+      database: state.database, schema, table,
+    }));
+  } catch { /* private mode: nothing to remember */ }
   renderTables();
   showChangesView();
   if (state.changesMode === 'new') {
@@ -1206,4 +1339,6 @@ on('#saveEdit', 'click', async () => {
 });
 
 checkPageVersion();
+renderLiveBar();
+startLiveTicker();
 restoreSession();
