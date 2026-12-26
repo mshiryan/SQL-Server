@@ -23,6 +23,7 @@ const state = {
   watch: null,
   watchAuto: true,
   watchTimer: null,
+  sideMode: 'changed',
 };
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -258,7 +259,6 @@ async function loadTables(database) {
   try {
     const data = await api(`/api/tables?database=${encodeURIComponent(database)}`);
     state.tables = data.tables;
-    $('#tableCount').textContent = fa(data.tables.length);
     renderTables();
     api('/api/session/database', {
       method: 'POST',
@@ -276,10 +276,36 @@ function changeCountFor(schema, table) {
   return group ? group.fieldCount : 0;
 }
 
-function renderTables() {
-  const filter = $('#tableSearch').value.toLowerCase();
-  const host = $('#tableList');
-  host.innerHTML = '';
+const formatWhen = (iso) => {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso || '';
+  const time = date.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === new Date().toDateString()) return time;
+  return `${date.toLocaleDateString('fa-IR')} ${time}`;
+};
+
+function renderChangedTables(host, filter) {
+  const changed = state.changes.filter((group) =>
+    (!state.database || group.database === state.database)
+    && `${group.schema}.${group.table}`.toLowerCase().includes(filter));
+
+  if (!changed.length) {
+    host.innerHTML = `<div class="placeholder">هیچ جدولی اخیراً تغییر نکرده است.<div class="placeholder-actions"><button type="button" class="btn subtle" id="sideShowAll">همهٔ جدول‌ها</button></div></div>`;
+    const button = $('#sideShowAll');
+    if (button) button.onclick = () => setSideMode('all');
+    return;
+  }
+
+  changed.forEach((group) => {
+    const button = document.createElement('button');
+    button.className = `table-item ${state.table === group.table && state.schema === group.schema ? 'active' : ''}`;
+    button.innerHTML = `<span class="changed-dot"></span><span class="table-name">${esc(group.table)}<small>${esc(group.schema)}</small></span><span class="change-badge" title="${fa(group.fieldCount)} فیلد تغییرکرده">${fa(group.fieldCount)} تغییر</span><span class="row-num">${esc(formatWhen(group.lastChange))}</span>`;
+    button.onclick = () => selectTable(group.schema, group.table);
+    host.append(button);
+  });
+}
+
+function renderAllTables(host, filter) {
   state.tables
     .filter((table) => `${table.schema}.${table.name}`.toLowerCase().includes(filter))
     .forEach((table) => {
@@ -293,6 +319,33 @@ function renderTables() {
   if (!host.children.length) host.innerHTML = '<div class="placeholder">جدولی پیدا نشد.</div>';
 }
 
+function renderTables() {
+  const filter = ($('#tableSearch').value || '').toLowerCase();
+  const host = $('#tableList');
+  host.innerHTML = '';
+  $('#sideChangedBtn').classList.toggle('active', state.sideMode === 'changed');
+  $('#sideAllBtn').classList.toggle('active', state.sideMode === 'all');
+  $('#sideChangedBtn').setAttribute('aria-pressed', String(state.sideMode === 'changed'));
+  $('#sideAllBtn').setAttribute('aria-pressed', String(state.sideMode === 'all'));
+
+  if (state.sideMode === 'changed') {
+    $('#tableCount').textContent = fa(state.changes.filter((group) =>
+      !state.database || group.database === state.database).length);
+    renderChangedTables(host, filter);
+  } else {
+    $('#tableCount').textContent = fa(state.tables.length);
+    renderAllTables(host, filter);
+  }
+}
+
+function setSideMode(mode) {
+  state.sideMode = mode;
+  renderTables();
+}
+
+$('#sideChangedBtn').onclick = () => setSideMode('changed');
+$('#sideAllBtn').onclick = () => setSideMode('all');
+$('#sideClearBtn').onclick = () => clearChangedList();
 $('#tableSearch').oninput = renderTables;
 $('#refreshDbs').onclick = () => state.connected && api('/api/databases')
   .then((data) => {
@@ -423,6 +476,7 @@ async function checkWatch(silent = false) {
     const data = await api(`/api/watch/check?${query}`);
     const before = state.watch?.newCount || 0;
     state.watch = data;
+    if (data.newCount > before) await loadChanges();
     renderChanges();
     if (data.newCount > before) {
       toast(`${fa(data.newCount)} رکورد تازه در ${state.schema}.${state.table} پیدا شد.`);
@@ -441,7 +495,7 @@ async function loadChanges() {
     const data = await api('/api/changes');
     state.changes = data.tables || [];
     renderChanges();
-    if (state.tables.length) renderTables();
+    renderTables();
   } catch (error) {
     state.changes = [];
     renderChanges(error.message);
@@ -674,24 +728,29 @@ function bindEmptyActions() {
   $('#emptyOpenRows').onclick = () => openRecords(schema, table, false);
 }
 
-async function clearActivityHistory() {
-  if (!window.confirm('فقط نمایش تاریخچه و گزارش برنامه پاک شود؟ هیچ داده‌ای از SQL Server حذف نمی‌شود.')) return;
-  const button = $('#clearActivity');
-  button.disabled = true;
+async function clearChangedList(button) {
+  if (!window.confirm('فهرست جدول‌های تغییرکرده و تاریخچهٔ نمایش پاک شود؟ هیچ داده‌ای از SQL Server حذف نمی‌شود و از این پس فقط تغییرات تازه نمایش داده می‌شوند.')) return;
+  if (button) button.disabled = true;
   try {
     await api('/api/activity/clear', { method: 'POST' });
     state.changes = [];
-    renderChanges();
-    if (state.tables.length) renderTables();
+    renderTables();
+    if (state.changesMode === 'new' && state.table) {
+      await startWatch(state.schema, state.table);
+    } else {
+      state.watch = null;
+      renderChanges();
+    }
     if (!$('#tableView').classList.contains('hidden') && state.changedOnly) await loadRows();
-    toast('نمایش تاریخچه پاک شد؛ داده‌های دیتابیس دست‌نخورده ماند.');
+    toast('فهرست پاک شد؛ از این پس فقط تغییرات تازه نمایش داده می‌شود.');
   } catch (error) {
     toast(error.message, true);
   } finally {
-    button.disabled = false;
+    if (button) button.disabled = false;
   }
 }
-$('#clearActivity').onclick = clearActivityHistory;
+
+$('#clearActivity').onclick = () => clearChangedList($('#clearActivity'));
 
 /* ---------- record grid ---------- */
 

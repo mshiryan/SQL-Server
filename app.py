@@ -191,6 +191,42 @@ def record_activity(item: dict[str, Any]) -> None:
         _activity.append(stamped)
 
 
+def activity_has(key_value: dict[str, Any], database: str, schema: str, table: str, field: str) -> bool:
+    """True when this database/table/record/field is already in the history."""
+    identity = _activity_identity({
+        "database": database, "schema": schema, "table": table,
+        "keyValue": key_value, "field": field,
+    })
+    with _lock:
+        return any(_activity_identity(item) == identity for item in _activity)
+
+
+def record_new_record(database: str, schema: str, table: str, record: dict[str, Any]) -> bool:
+    """Add a record discovered by the watcher to the change history (once)."""
+    field = "(رکورد جدید)"
+    key_value = record.get("key") or {}
+    if activity_has(key_value, database, schema, table, field):
+        return False
+    summary = ", ".join(
+        f"{item['name']}={activity_text(item['value'])}"
+        for item in record.get("fields", [])[:3]
+    )
+    record_activity({
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "database": database,
+        "schema": schema,
+        "table": table,
+        "field": field,
+        "key": record.get("keyDisplay", ""),
+        "keyDisplay": record.get("keyDisplay", ""),
+        "keyValue": {name: json_value(value) for name, value in key_value.items()},
+        "old": None,
+        "new": summary,
+        "description": "رکورد تازه‌ای که بیرون از این برنامه اضافه شد",
+    })
+    return True
+
+
 def activity_items(
     database: str | None = None, schema: str | None = None, table: str | None = None
 ) -> list[dict[str, Any]]:
@@ -856,6 +892,10 @@ def check_watch():
                 conn, database, schema, table, pk, cols,
                 new_tokens_sorted[:WATCH_RECORD_LIMIT],
             )
+            # New rows are changes too: they must reach the changed-tables list
+            # and the report.  Each record is added only once.
+            for record in records:
+                record_new_record(database, schema, table, record)
         payload = watch or {}
         payload.update(
             watching=True,
