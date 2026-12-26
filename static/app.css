@@ -246,6 +246,29 @@ footer span{padding:0 7px;color:#c5cbd4}
 .watch-status::before{content:'●';margin-left:5px;font-size:8px;vertical-align:middle}
 #trackStatus{margin:0 0 10px}
 
+/* live status bar */
+.live-bar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:0 0 16px;padding:11px 14px;border-radius:12px;border:1px solid #e6ebf4;background:#f8fafd;transition:background .2s,border-color .2s}
+.live-left{display:flex;align-items:center;gap:10px;min-width:0}
+.live-left>div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.live-left b{font-size:12px;font-weight:700;color:#3a4861}
+.live-left span{font-size:10.5px;color:#8a95a7;line-height:1.7;word-break:break-word}
+.live-dot{width:10px;height:10px;border-radius:50%;flex:none;background:#c2cad6}
+.live-right{display:flex;align-items:center;gap:8px;font-size:10px;color:#8a95a7;flex-wrap:wrap}
+.live-count{font-size:10px;font-weight:700;color:#1f7a4f;background:#eefaf3;border:1px solid #cdeeda;border-radius:20px;padding:3px 9px}
+.live-bar.live{background:#f2fbf6;border-color:#cdeeda}
+.live-bar.live .live-dot{background:#29a86b;animation:livePulse 1.6s infinite}
+.live-bar.live b{color:#1f7a4f}
+.live-bar.wait{background:#f6f8ff;border-color:#dfe6f7}
+.live-bar.wait .live-dot{background:#5b7cf0}
+.live-bar.detected{background:#eefaf3;border-color:#9fdcba;box-shadow:0 4px 16px #1f7a4f14}
+.live-bar.detected .live-dot{background:#1f7a4f;animation:livePulse 1s 3}
+.live-bar.detected b{color:#14663f;font-size:12.5px}
+.live-bar.error{background:#fff4f3;border-color:#f3c9c5}
+.live-bar.error .live-dot{background:#cf4b43}
+.live-bar.error b{color:#a5382f}
+.live-bar.off{background:#f7f8fa}
+@keyframes livePulse{0%{box-shadow:0 0 0 0 #29a86b55}70%{box-shadow:0 0 0 7px #29a86b00}100%{box-shadow:0 0 0 0 #29a86b00}}
+
 /* stale page / version mismatch banner */
 .version-warning{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:0 0 14px;padding:12px 15px;border-radius:12px;background:#fff8e6;border:1px solid #f3dfae;color:#7a5a15;font-size:11.5px;line-height:1.9}
 .version-warning b{display:block;font-size:12.5px;color:#6b4c0d;margin-bottom:3px}

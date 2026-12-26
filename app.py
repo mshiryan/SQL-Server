@@ -13,7 +13,7 @@ from io import BytesIO
 
 # Bumped whenever templates/static change, so the page can tell whether the
 # browser is running an older HTML together with a newer app.js.
-APP_VERSION = "4.3.0"
+APP_VERSION = "4.4.0"
 
 app = Flask(__name__)
 app.config.update(JSON_SORT_KEYS=False, MAX_CONTENT_LENGTH=2 * 1024 * 1024)

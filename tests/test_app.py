@@ -666,6 +666,12 @@ class AppTests(unittest.TestCase):
         for element_id in ('sideChangedBtn', 'sideAllBtn', 'sideClearBtn', 'newRecordsModeBtn'):
             self.assertIn(f'id="{element_id}"', page)
 
+    def test_live_status_bar_is_rendered(self):
+        page = self.client.get('/').get_data(as_text=True)
+        for element_id in ('liveBar', 'liveDot', 'liveTitle', 'liveDetail', 'liveMeta', 'liveCount'):
+            self.assertIn(f'id="{element_id}"', page)
+        self.assertIn('پایش زنده غیرفعال است', page)
+
     def test_html_and_assets_are_not_cached(self):
         for path in ('/', '/static/app.js'):
             response = self.client.get(path)
