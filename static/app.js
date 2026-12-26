@@ -57,6 +57,9 @@ const state = {
   watchAuto: true,
   watchTimer: null,
   sideMode: 'changed',
+  dbTimer: null,
+  dbPollBusy: false,
+  lastPollAt: '',
 };
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -100,7 +103,7 @@ function toast(text, error = false) {
 
 /* ---------- page/version handshake ---------- */
 
-const APP_VERSION = '4.1.0';
+const APP_VERSION = '4.2.0';
 
 function showVersionBanner(pageVersion, serverVersion) {
   if (document.getElementById('versionWarning')) return;
@@ -229,11 +232,13 @@ function applyConnection(databases, serverName, version) {
 
 async function afterConnect(preferredDatabase = '') {
   showChangesView();
+  startDatabasePolling();
   await loadChanges();
   const target = state.databases.includes(preferredDatabase)
     ? preferredDatabase
     : state.databases[0];
   if (target) await loadTables(target);
+  await pollDatabaseChanges(true);
 }
 
 on('#disconnectBtn', 'click', async () => {
@@ -250,7 +255,10 @@ on('#disconnectBtn', 'click', async () => {
   state.table = '';
   state.changes = [];
   state.watch = null;
+  state.lastPollAt = '';
   stopWatchPolling();
+  stopDatabasePolling();
+  renderWatchStatus();
   setConnectedBadge(false);
   $('#dbList').innerHTML = '<div class="placeholder">برای شروع، ابتدا به سرور وصل شوید.</div>';
   $('#tablePane').classList.add('hidden');
@@ -324,6 +332,63 @@ async function restoreSession() {
   }
 }
 
+/* ---------- automatic database monitoring ----------
+ * Independent of the visible mode: every 15 s the backend compares the table
+ * row counts and the primary-key high-water marks, so a record added in Holoo
+ * or SSMS is noticed even when its table was never opened here.
+ */
+function stopDatabasePolling() {
+  if (state.dbTimer) {
+    clearInterval(state.dbTimer);
+    state.dbTimer = null;
+  }
+}
+
+function startDatabasePolling() {
+  stopDatabasePolling();
+  if (!state.connected) return;
+  state.dbTimer = setInterval(() => pollDatabaseChanges(true), 15000);
+}
+
+async function pollDatabaseChanges(silent = false) {
+  if (!state.connected || !state.database || state.dbPollBusy) return;
+  state.dbPollBusy = true;
+  try {
+    const data = await api(`/api/changed-tables?database=${encodeURIComponent(state.database)}`);
+    state.lastPollAt = new Date().toISOString();
+    renderWatchStatus();
+    if (data.baselineCreated) {
+      if (!silent) toast('وضعیت پایهٔ دیتابیس ثبت شد؛ از این پس رکوردهای تازه خودکار شناسایی می‌شوند.');
+      return;
+    }
+    if (data.newCount > 0) {
+      const names = (data.tables || []).filter((table) => table.detected > 0)
+        .map((table) => `${table.schema}.${table.table}`);
+      await loadChanges();
+      toast(`${fa(data.newCount)} رکورد تازه شناسایی شد: ${names.join('، ')}`);
+      if (state.changesMode === 'new' && state.table) checkWatch(true);
+    }
+  } catch {
+    /* a dropped connection is reported by the other calls */
+  } finally {
+    state.dbPollBusy = false;
+  }
+}
+
+function renderWatchStatus() {
+  const host = $('#watchStatus');
+  if (!host) return;
+  if (!state.connected || !state.database) {
+    host.className = 'watch-status off';
+    host.textContent = 'پایش خودکار: غیرفعال';
+    return;
+  }
+  host.className = 'watch-status on';
+  host.textContent = state.lastPollAt
+    ? `پایش خودکار فعال · آخرین بررسی ${formatWhen(state.lastPollAt)}`
+    : 'پایش خودکار فعال · در حال بررسی…';
+}
+
 /* ---------- databases & tables ---------- */
 
 function renderDbs() {
@@ -347,6 +412,9 @@ async function loadTables(database) {
     const data = await api(`/api/tables?database=${encodeURIComponent(database)}`);
     state.tables = data.tables;
     renderTables();
+    state.lastPollAt = '';
+    startDatabasePolling();
+    pollDatabaseChanges(true);
     api('/api/session/database', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

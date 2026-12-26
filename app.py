@@ -13,7 +13,7 @@ from io import BytesIO
 
 # Bumped whenever templates/static change, so the page can tell whether the
 # browser is running an older HTML together with a newer app.js.
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.2.0"
 
 app = Flask(__name__)
 app.config.update(JSON_SORT_KEYS=False, MAX_CONTENT_LENGTH=2 * 1024 * 1024)
@@ -396,6 +396,58 @@ WATCH_KEY_LIMIT = 300_000
 WATCH_RECORD_LIMIT = 20
 WATCH_FIELD_LIMIT = 30
 
+# ---------------------------------------------------------------------------
+# Background change detection
+#
+# The watcher above needs the table to be open first.  To notice records that
+# another program (Holoo, SSMS) adds anywhere in the database, we poll the row
+# counts from sys.partitions (very cheap) and, only for tables whose count
+# grew, compare a high-water mark of the primary key with its current value.
+# New rows therefore are found without any prior baseline on that table.
+# ---------------------------------------------------------------------------
+_table_counts: dict[str, dict[str, int]] = {}
+_row_marks: dict[str, dict[str, Any]] = {}
+_marks_loaded = False
+
+COMPARABLE_TYPES = {
+    "int", "bigint", "smallint", "tinyint", "decimal", "numeric", "money",
+    "smallmoney", "float", "real", "char", "varchar", "nchar", "nvarchar",
+    "date", "datetime", "datetime2", "smalldatetime",
+}
+
+
+def marks_path() -> Path:
+    override = os.environ.get("SQLMON_MARKS_PATH")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".holoo-sql-monitor-marks.json"
+
+
+def load_marks() -> None:
+    global _marks_loaded
+    if _marks_loaded:
+        return
+    _marks_loaded = True
+    try:
+        with open(marks_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return
+    if isinstance(data, dict):
+        with _lock:
+            _row_marks.update({str(key): value for key, value in data.items() if isinstance(value, dict)})
+
+
+def save_marks() -> None:
+    path = marks_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(_row_marks, handle, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
 
 def watch_id(database: str, schema: str, table: str) -> str:
     return f"{database}.{schema}.{table}"
@@ -502,6 +554,180 @@ def store_watch(database, schema, table, tokens, pk, cols) -> dict[str, Any]:
 def start_watch(conn, database, schema, table) -> dict[str, Any]:
     tokens, pk, cols = read_key_set(conn, database, schema, table)
     return store_watch(database, schema, table, tokens, pk, cols)
+
+
+def read_table_counts(conn) -> list[dict[str, Any]]:
+    rows = conn.cursor().execute("""SELECT s.name, t.name, SUM(p.rows) AS row_count
+             FROM sys.tables t JOIN sys.schemas s ON t.schema_id=s.schema_id
+             LEFT JOIN sys.partitions p ON p.object_id=t.object_id AND p.index_id IN (0,1)
+             GROUP BY s.name,t.name ORDER BY s.name,t.name""").fetchall()
+    return [{"schema": r[0], "name": r[1], "rowCount": int(r[2] or 0)} for r in rows]
+
+
+def read_table_columns(conn) -> dict[str, list[dict[str, Any]]]:
+    """Primary key and column metadata of every table in one query."""
+    rows = conn.cursor().execute("""SELECT s.name, t.name, c.name, ty.name, c.max_length,
+                                          c.is_nullable, c.is_identity, c.is_computed,
+                                          CASE WHEN pkc.column_id IS NULL THEN 0 ELSE 1 END
+             FROM sys.tables t
+             JOIN sys.schemas s ON t.schema_id = s.schema_id
+             JOIN sys.columns c ON c.object_id = t.object_id
+             JOIN sys.types ty ON c.user_type_id = ty.user_type_id
+             LEFT JOIN (SELECT ic.object_id, ic.column_id FROM sys.indexes i
+                        JOIN sys.index_columns ic
+                          ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+                        WHERE i.is_primary_key = 1) pkc
+                    ON pkc.object_id = c.object_id AND pkc.column_id = c.column_id
+             ORDER BY s.name, t.name, c.column_id""").fetchall()
+    tables: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        tables.setdefault(f"{row[0]}.{row[1]}", []).append({
+            "name": row[2], "type": row[3], "maxLength": row[4], "nullable": bool(row[5]),
+            "identity": bool(row[6]), "computed": bool(row[7]), "primaryKey": bool(row[8]),
+        })
+    return tables
+
+
+def top_key(conn, schema: str, table: str, column_name: str):
+    row = conn.cursor().execute(
+        f"SELECT MAX({quote_identifier(column_name)}) "
+        f"FROM {quote_identifier(schema)}.{quote_identifier(table)}"
+    ).fetchone()
+    return row[0] if row else None
+
+
+def rows_above_mark(conn, schema: str, table: str, cols: list[dict[str, Any]],
+                    column: dict[str, Any], mark: Any):
+    """Return the rows whose single primary key is greater than the mark."""
+    names = [c["name"] for c in cols]
+    key_name = column["name"]
+    qtable = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    select = ", ".join(quote_identifier(name) for name in names)
+    rows = conn.cursor().execute(
+        f"SELECT {select} FROM {qtable} WHERE {quote_identifier(key_name)} > ? "
+        f"ORDER BY {quote_identifier(key_name)} ASC",
+        (mark,),
+    ).fetchall()
+    records = []
+    for row in rows[:WATCH_RECORD_LIMIT]:
+        values = {name: json_value(value) for name, value in zip(names, row)}
+        fields = [
+            {"name": name, "value": values[name]}
+            for name in names
+            if values[name] is not None and str(values[name]).strip() != ""
+        ]
+        fields.sort(key=lambda item: 0 if item["name"] == key_name else 1)
+        key_value = {key_name: values[key_name]}
+        records.append({
+            "key": key_value,
+            "keyDisplay": f"{key_name}={activity_text(values[key_name])}",
+            "fields": fields[:WATCH_FIELD_LIMIT],
+            "fieldCount": len(fields),
+            "columnCount": len(names),
+        })
+    return records
+
+
+def detect_new_records(conn, database: str) -> dict[str, Any]:
+    """Find records added by other programs, without any prior setup.
+
+    Row counts (sys.partitions) tell *which* tables grew; a persisted
+    high-water mark of the primary key then names the exact new rows.  Because
+    the marks survive restarts, a record added while the program was closed is
+    still found on the next start.
+    """
+    load_marks()
+    counts = read_table_counts(conn)
+    previous = _table_counts.get(database)
+    _table_counts[database] = {f"{item['schema']}.{item['name']}": item["rowCount"] for item in counts}
+    first_poll = previous is None
+    had_marks = any(key.startswith(f"{database}.") for key in _row_marks)
+    columns_map = read_table_columns(conn)
+
+    changed_tables: list[dict[str, Any]] = []
+    detected_total = 0
+    marks_changed = False
+
+    for item in counts:
+        table_key = f"{item['schema']}.{item['name']}"
+        token = f"{database}.{table_key}"
+        cols = columns_map.get(table_key) or []
+        pk = [column for column in cols if column["primaryKey"]]
+        before = None if previous is None else previous.get(table_key)
+        grew = before is not None and item["rowCount"] > before
+        delta = (item["rowCount"] - before) if grew else 0
+        usable = len(pk) == 1 and str(pk[0].get("type", "")).lower() in COMPARABLE_TYPES
+
+        if not usable:
+            if grew:
+                changed_tables.append({
+                    "schema": item["schema"], "table": item["name"],
+                    "rowCount": item["rowCount"], "delta": delta, "detected": 0, "records": [],
+                    "note": "کلید اصلی تک‌ستونی قابل‌مقایسه ندارد؛ فقط تغییر تعداد شناسایی شد.",
+                })
+            continue
+
+        column = pk[0]
+        mark = (_row_marks.get(token) or {}).get("mark")
+        if mark is None:
+            try:
+                top = top_key(conn, item["schema"], item["name"], column["name"])
+                if top is not None:
+                    _row_marks[token] = {
+                        "mark": json_value(top), "primaryKey": column["name"],
+                        "schema": item["schema"], "table": item["name"],
+                        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    }
+                    marks_changed = True
+                    if grew:
+                        changed_tables.append({
+                            "schema": item["schema"], "table": item["name"],
+                            "rowCount": item["rowCount"], "delta": delta, "detected": 0,
+                            "records": [], "note": "وضعیت پایه برای این جدول ثبت شد؛ رکوردهای بعدی شناسایی می‌شوند.",
+                        })
+            except Exception:
+                pass
+            continue
+
+        if not (first_poll or grew):
+            continue
+        try:
+            records = rows_above_mark(conn, item["schema"], item["name"], cols, column, mark)
+            if records:
+                for record in records:
+                    record_new_record(database, item["schema"], item["name"], record)
+                detected_total += len(records)
+                _row_marks[token] = {
+                    "mark": records[-1]["key"][column["name"]], "primaryKey": column["name"],
+                    "schema": item["schema"], "table": item["name"],
+                    "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+                }
+                marks_changed = True
+            if records or grew:
+                changed_tables.append({
+                    "schema": item["schema"], "table": item["name"],
+                    "rowCount": item["rowCount"], "delta": delta,
+                    "detected": len(records), "records": records,
+                })
+        except Exception as exc:  # one broken table must never stop the poll
+            changed_tables.append({
+                "schema": item["schema"], "table": item["name"], "rowCount": item["rowCount"],
+                "delta": delta, "detected": 0, "records": [], "note": str(exc),
+            })
+
+    if marks_changed:
+        save_marks()
+    baseline_created = first_poll and not had_marks
+    payload: dict[str, Any] = {
+        "baselineCreated": baseline_created,
+        "tables": changed_tables,
+        "newCount": detected_total,
+        "changedTableCount": len(changed_tables),
+        "watchedTables": sum(1 for key in _row_marks if key.startswith(f"{database}.")),
+    }
+    if baseline_created:
+        payload["message"] = "وضعیت پایهٔ دیتابیس ثبت شد؛ از این پس رکوردهای تازه خودکار شناسایی می‌شوند."
+    return payload
 
 
 @app.after_request
@@ -920,6 +1146,20 @@ def check_watch():
             recordLimit=WATCH_RECORD_LIMIT,
             currentCount=len(tokens),
         )
+        return jsonify(payload)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(error=str(exc)), 503
+
+
+@app.get("/api/changed-tables")
+def changed_tables():
+    """Poll the database for tables that gained rows, with the new records."""
+    try:
+        database = ensure_db_name(request.args.get("database", ""))
+        with get_connection(database) as conn:
+            payload = detect_new_records(conn, database)
         return jsonify(payload)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
