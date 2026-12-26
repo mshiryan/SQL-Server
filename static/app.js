@@ -110,7 +110,7 @@ function toast(text, error = false) {
 
 /* ---------- page/version handshake ---------- */
 
-const APP_VERSION = '4.4.0';
+const APP_VERSION = '4.5.0';
 
 function showVersionBanner(pageVersion, serverVersion) {
   if (document.getElementById('versionWarning')) return;
@@ -169,8 +169,10 @@ const field = (name) => form?.elements?.[name] || $('[name="' + name + '"]');
 
 function setConnectedBadge(connected, serverInfo = '') {
   const badge = $('#connectionBadge');
-  badge.className = `badge ${connected ? 'on' : 'off'}`;
-  badge.textContent = connected ? '● متصل' : '● قطع';
+  if (badge) {
+    badge.className = `pill ${connected ? 'on' : 'off'}`;
+    badge.textContent = connected ? '● متصل' : '● قطع';
+  }
   const info = $('#serverInfo');
   if (serverInfo) {
     info.textContent = serverInfo;
@@ -237,6 +239,8 @@ function applyConnection(databases, serverName, version) {
   renderDbs();
   startLiveTicker();
   renderLiveBar();
+  setConnectPanelCollapsed(true);
+  renderConnectionSummary();
 }
 
 async function afterConnect(preferredDatabase = '') {
@@ -284,6 +288,8 @@ on('#disconnectBtn', 'click', async () => {
   $('#changesGroups').innerHTML = '';
   $('#changesCount').textContent = '';
   showWelcome();
+  setConnectPanelCollapsed(false);
+  renderConnectionSummary();
   form.reset();
   field('legacy2008').checked = true;
   field('remember').checked = true;
@@ -309,10 +315,7 @@ function fillForm(config, remembered, passwordSaved) {
 }
 
 function applySession(data) {
-  setConnectedBadge(true, `${data.serverName}  ·  SQL Server ${data.version}`);
-  state.connected = true;
-  state.databases = data.databases;
-  renderDbs();
+  applyConnection(data.databases, data.serverName, data.version);
   msg($('#connectMessage'), 'اتصال ذخیره‌شده به‌طور خودکار برقرار شد؛ نیازی به وارد کردن دوبارهٔ مشخصات نیست.');
   return afterConnect(data.lastDatabase);
 }
@@ -514,21 +517,21 @@ function renderTrackStatus() {
   if (!host) return;
   const track = state.trackState;
   if (!track || !state.connected) {
-    host.className = 'watch-status off';
+    host.className = 'side-note off';
     host.textContent = 'پایش تغییر این جدول: غیرفعال';
     return;
   }
   if (track.loading) {
-    host.className = 'watch-status';
+    host.className = 'side-note';
     host.textContent = 'پایش تغییر: در حال آماده‌سازی…';
     return;
   }
   if (!track.ok) {
-    host.className = 'watch-status off';
-    host.textContent = `پایش تغییر این جدول ممکن نیست: ${track.error || ''}`;
+    host.className = 'side-note error';
+    host.textContent = `پایش ممکن نیست: ${track.error || ''}`;
     return;
   }
-  host.className = 'watch-status on';
+  host.className = 'side-note on';
   host.textContent = track.lastChangeAt
     ? `پایش تغییر ${track.schema}.${track.table} فعال · آخرین تغییر ${formatWhen(track.lastChangeAt)}`
     : `پایش تغییر ${track.schema}.${track.table} فعال (${fa(track.rowCount)} رکورد) · هر ۱۲ ثانیه بررسی می‌شود`;
@@ -588,15 +591,40 @@ function renderWatchStatus() {
   const host = $('#watchStatus');
   if (!host) return;
   if (!state.connected || !state.database) {
-    host.className = 'watch-status off';
+    host.className = 'side-note off';
     host.textContent = 'پایش خودکار: غیرفعال';
     return;
   }
-  host.className = 'watch-status on';
+  host.className = 'side-note on';
   host.textContent = state.lastPollAt
     ? `پایش خودکار فعال · آخرین بررسی ${formatWhen(state.lastPollAt)}`
     : 'پایش خودکار فعال · در حال بررسی…';
 }
+
+/* ---------- connection panel state ---------- */
+function setConnectPanelCollapsed(collapsed) {
+  const panel = $('#connectPanel');
+  if (!panel) return;
+  panel.classList.toggle('collapsed', collapsed);
+  const button = $('#connectToggle');
+  if (button) button.textContent = collapsed ? 'تغییر اتصال' : 'بستن';
+}
+
+function renderConnectionSummary() {
+  const chip = $('#connectionSummary');
+  if (!chip) return;
+  if (!state.connected) {
+    chip.classList.add('hidden');
+    return;
+  }
+  chip.textContent = `متصل · ${state.database || 'بدون دیتابیس'}`;
+  chip.classList.remove('hidden');
+}
+
+on('#connectToggle', 'click', () => {
+  const panel = $('#connectPanel');
+  setConnectPanelCollapsed(!panel.classList.contains('collapsed'));
+});
 
 /* ---------- databases & tables ---------- */
 
@@ -622,6 +650,7 @@ async function loadTables(database) {
     state.tables = data.tables;
     renderTables();
     state.lastPollAt = '';
+    renderConnectionSummary();
     startDatabasePolling();
     pollDatabaseChanges(true);
     restoreLastTable(database);
@@ -904,7 +933,7 @@ function latestChangeCard({ group, change }, othersCount) {
       <div class="change-group-head">
         <div>
           <h3>${esc(group.schema)}.${esc(group.table)} <span class="db-tag">${esc(group.database)}</span></h3>
-          <span class="change-group-meta">آخرین تغییر ثبت‌شده · ${esc(change.time)}</span>
+          <span class="change-group-meta">آخرین تغییر ثبت‌شده · ${esc(formatWhen(change.time))}</span>
         </div>
         <div class="head-actions">
           <button type="button" class="btn subtle" data-records-schema="${esc(group.schema)}" data-records-table="${esc(group.table)}">رکوردهای تغییرکرده</button>
@@ -1091,7 +1120,7 @@ function renderChanges(error = '') {
       </div>
       <div class="change-fields-wrap"><table class="change-fields-table">
         <thead><tr><th>فیلد تغییرکرده</th><th>کلید رکورد</th><th>مقدار ثبت‌شده</th><th>مقدار قبلی</th><th>زمان</th><th>شرح کار</th></tr></thead>
-        <tbody>${group.changes.map((item) => `<tr><td class="changed-field"><b>${esc(item.field)}</b></td><td>${esc(item.keyDisplay || item.key)}</td><td class="registered-value">${valueHtml(item.new)}</td><td>${valueHtml(item.old)}</td><td>${esc(item.time)}</td><td>${esc(item.description)}</td></tr>`).join('')}</tbody>
+        <tbody>${group.changes.map((item) => `<tr><td class="changed-field"><b>${esc(item.field)}</b></td><td>${esc(item.keyDisplay || item.key)}</td><td class="registered-value">${valueHtml(item.new)}</td><td>${valueHtml(item.old)}</td><td>${esc(formatWhen(item.time))}</td><td>${esc(item.description)}</td></tr>`).join('')}</tbody>
       </table></div>
     </section>`).join('');
   bindGroupActions();

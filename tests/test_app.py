@@ -57,7 +57,8 @@ class AppTests(unittest.TestCase):
     def test_home_loads(self):
         response = self.client.get('/')
         self.assertEqual(response.status_code, 200)
-        self.assertIn('دیتابیس‌نگار'.encode(), response.data)
+        self.assertIn('دیدبان هلو'.encode(), response.data)
+        self.assertIn('id="connectForm"'.encode(), response.data)
 
     def test_quote_identifier_escapes_closing_bracket(self):
         self.assertEqual(webapp.quote_identifier('odd]name'), '[odd]]name]')
